@@ -358,11 +358,17 @@ fn choose_linear<'a>(
 /// Server configuration for TCP (ALPN h2 / http/1.1) or QUIC (ALPN h3, TLS 1.3 only). `tickets`:
 /// TCP session tickets sealed with keys from a shared seed (src/tickets.rs), else with keys of
 /// this process; QUIC keeps its single-use tickets (0-RTT) whatever it is given.
+///
+/// `verifier`: client certificates are asked for and checked by it (src/client_auth.rs; TCP
+/// only). Such a configuration resumes no session: a resumed handshake would pass the verifier
+/// by, and a certificate revoked or a CA taken out since would go on being accepted for as long
+/// as the client's tickets live.
 pub fn server_config(
     resolver: Arc<CertResolver>,
     alpn: &[&[u8]],
     quic: bool,
     tickets: Option<Arc<crate::tickets::TicketKeys>>,
+    verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
 ) -> Result<rustls::ServerConfig> {
     let builder = rustls::ServerConfig::builder_with_provider(provider());
     let builder = if quic {
@@ -371,11 +377,21 @@ pub fn server_config(
         builder.with_safe_default_protocol_versions()?
     };
     let certificates = resolver.loaded.read().map_or(1, |l| l.len());
-    let mut config = builder.with_no_client_auth().with_cert_resolver(resolver);
+    let verified = verifier.is_some();
+    let mut config = match verifier {
+        Some(verifier) => builder.with_client_cert_verifier(verifier),
+        None => builder.with_no_client_auth(),
+    }
+    .with_cert_resolver(resolver);
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     // Compressed chains: one per certificate and algorithm, never evicted while those are in use.
     let compressions = certificates * config.cert_compressors.len();
     config.cert_compression_cache = Arc::new(rustls::compress::CompressionCache::new(compressions.max(4)));
+    if verified {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        return Ok(config);
+    }
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(SESSION_CACHE);
     if quic {
         // Stateful tickets (the default: no ticketer) allow 0-RTT; quinn takes exactly this value.
@@ -699,7 +715,7 @@ mod tests {
                 stamp: Vec::new(),
             }])),
         });
-        let server = Arc::new(server_config(resolver, &[b"h2"], false, None).unwrap());
+        let server = Arc::new(server_config(resolver, &[b"h2"], false, None, None).unwrap());
         assert_eq!(server.cert_compressors.len(), 2, "brotli and zlib");
 
         let client = |decompressors: Vec<&'static dyn rustls::compress::CertDecompressor>| {
@@ -791,7 +807,7 @@ mod tests {
         // Two replicas: their own configurations and keys, made from one seed.
         let replica = |seed: Option<&[u8]>| {
             let keys = seed.map(|seed| Arc::new(crate::tickets::TicketKeys::new(seed).unwrap()));
-            Arc::new(server_config(resolver(), &[b"h2"], false, keys).unwrap())
+            Arc::new(server_config(resolver(), &[b"h2"], false, keys, None).unwrap())
         };
         let (a, b) = (replica(Some(seed)), replica(Some(seed)));
         let browser = client();

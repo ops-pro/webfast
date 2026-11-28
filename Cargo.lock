@@ -2418,6 +2418,7 @@ dependencies = [
  "tracing-subscriber",
  "walkdir",
  "webpki-roots",
+ "x509-parser",
  "zstd",
 ]
 

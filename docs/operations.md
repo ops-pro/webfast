@@ -214,6 +214,8 @@ example.com, www.example.com {
 - The PEM files are looked at every minute and re-read when they change (renewals); there is no
   ACME client — certbot, lego or acme.sh write the files.
 - HTTP/2 over TLS; HTTP/3 (QUIC) on the same port number over UDP, advertised with `Alt-Svc`.
+- Client certificates (`client_auth`, docs/configuration.md): asked for per site, over TCP only;
+  such a site resumes no session and has no HTTP/3.
 - Resumption: TLS 1.3 session tickets and a cache of 16 384 sessions. The ticket keys live in the
   process: after a restart, or on another replica, a full handshake. With
   `WEB_TLS_TICKET_SEED` (or `WEB_TLS_TICKET_SEED_FILE`, a file that holds it, such as a mounted

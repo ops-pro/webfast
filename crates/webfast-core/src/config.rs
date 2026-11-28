@@ -220,6 +220,11 @@ pub struct Site {
     /// Ready answers for its files, worked out when the server starts and again when its files
     /// change (src/memo.rs, src/watch.rs); empty meanwhile: requests take the chain.
     pub answers: arc_swap::ArcSwapOption<crate::memo::Answers>,
+    /// `tls { client_auth { … } }`: the client certificates its connections are asked for
+    /// (src/client_auth.rs); a request reaches the site only over a connection whose handshake
+    /// was under this very policy (src/server.rs: 421 otherwise).
+    #[cfg(feature = "client-auth")]
+    pub client_auth: Option<Arc<crate::client_auth::Spec>>,
 }
 
 /// Caddy's default directive order (httpcaddyfile); the modules' directives are put in it where
@@ -407,6 +412,9 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
         let mut tls: Vec<(PathBuf, PathBuf)> = Vec::new();
         // `tls <email>`: the site's contact for the certificates obtained for it.
         let mut tls_email: Option<String> = None;
+        // `tls { client_auth { … } }`: client certificates (src/client_auth.rs).
+        #[cfg(feature = "client-auth")]
+        let mut client_auth: Option<Arc<crate::client_auth::Spec>> = None;
         let mut log: Option<Arc<AccessLog>> = None;
         let mut body = Vec::new();
         let mut error_blocks = Vec::new();
@@ -414,7 +422,29 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
             match line.name() {
                 "handle_errors" => error_blocks.push(line),
                 "tls" => {
-                    if line.block.is_none() && line.tokens.len() == 2 {
+                    let inner = line.block.as_deref().unwrap_or(&[]);
+                    if let Some(other) = inner.iter().find(|sub| sub.name() != "client_auth") {
+                        bail!(at_err(
+                            &other.at,
+                            format!("tls: {} is not supported (a tls block takes client_auth)", other.name())
+                        ));
+                    }
+                    #[cfg(not(feature = "client-auth"))]
+                    if let Some(sub) = inner.first() {
+                        bail!(at_err(&sub.at, "client_auth: built without the client-auth feature"));
+                    }
+                    #[cfg(feature = "client-auth")]
+                    for sub in inner {
+                        if client_auth.is_some() {
+                            bail!(at_err(&sub.at, "client_auth is given twice"));
+                        }
+                        client_auth = Some(Arc::new(parse_client_auth(sub)?));
+                    }
+                    // `tls { … }` alone: the certificate is obtained, or given by another line.
+                    if line.block.is_some() && line.tokens.len() == 1 {
+                        continue;
+                    }
+                    if line.tokens.len() == 2 {
                         let arg = static_text(&line.tokens[1])?;
                         if arg == "internal" {
                             bail!(at_err(&line.at, "tls internal is not supported (no local CA)"));
@@ -425,10 +455,10 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                         tls_email = Some(arg);
                         continue;
                     }
-                    if line.block.is_some() || line.tokens.len() != 3 {
+                    if line.tokens.len() != 3 {
                         bail!(at_err(
                             &line.at,
-                            "tls: `tls <cert_file> <key_file>`, or `tls <email>` (a tls block is not supported)"
+                            "tls: `tls <cert_file> <key_file>`, or `tls <email>`, each with or without a block"
                         ));
                     }
                     let cert = PathBuf::from(static_text(&line.tokens[1])?);
@@ -477,6 +507,13 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                 Some("https") => true,
                 _ => !tls.is_empty() || port == globals.https_port,
             };
+            #[cfg(feature = "client-auth")]
+            if !secure && client_auth.is_some() {
+                bail!(at_err(
+                    &block.at,
+                    format!("{}: client_auth needs an HTTPS site", address.text)
+                ));
+            }
             let hosts = if address.host.is_empty() || address.host == "*" {
                 Vec::new()
             } else {
@@ -542,6 +579,8 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                     errors: errors.clone(),
                     log: log.clone(),
                     answers: arc_swap::ArcSwapOption::empty(),
+                    #[cfg(feature = "client-auth")]
+                    client_auth: client_auth.clone(),
                 },
                 at: block.at.clone(),
             });
@@ -666,6 +705,8 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                     errors: None,
                     log: None,
                     answers: arc_swap::ArcSwapOption::empty(),
+                    #[cfg(feature = "client-auth")]
+                    client_auth: None,
                 });
             }
             if !sites.is_empty() {
@@ -1075,6 +1116,264 @@ fn one_arg(line: &Line) -> Result<String> {
         bail!(at_err(&line.at, format!("{} takes exactly one argument", line.name())));
     }
     Ok(line.tokens[1].text.clone())
+}
+
+/// `client_auth { … }` of a site's `tls` block: Caddy's `mode` and `trust_pool` (`file`, `inline`,
+/// `http`; the older `trusted_ca_cert_file` and `trusted_ca_cert` too), and this server's own
+/// `refresh` and `max_stale` of an `http` pool and `revocation` (src/client_auth.rs).
+#[cfg(feature = "client-auth")]
+fn parse_client_auth(line: &Line) -> Result<crate::client_auth::Spec> {
+    use crate::client_auth::{Checked, Mode, Pool, Revocation, Source, Spec};
+    if line.tokens.len() != 1 || line.block.is_none() {
+        bail!(at_err(&line.at, "client_auth takes a block"));
+    }
+    let file = |token: &Token| -> Result<Source> { Ok(Source::File(PathBuf::from(static_text(token)?))) };
+    let url = |token: &Token| -> Result<Source> {
+        let text = static_text(token)?;
+        let uri: http::Uri = text.parse().map_err(|_| token_err(token, "not a URL"))?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+            bail!(token_err(token, "an http:// or https:// URL is expected"));
+        }
+        Ok(Source::Url(uri))
+    };
+    let inline = |token: &Token| -> Result<Source> {
+        let der = crate::client_auth::decode_base64(&static_text(token)?)
+            .filter(|der| crate::client_auth::ClientCert::parse(der, false).is_some())
+            .ok_or_else(|| token_err(token, "a certificate in base64 (DER) is expected"))?;
+        Ok(Source::Inline(der))
+    };
+    // A time between two readings: not so short that a source is asked without pause.
+    let interval = |sub: &Line, what: &str| -> Result<Duration> {
+        if sub.tokens.len() != 2 || sub.block.is_some() {
+            bail!(at_err(&sub.at, format!("{what} takes a duration")));
+        }
+        let duration = parse_duration(&sub.tokens[1].text).map_err(|e| token_err(&sub.tokens[1], e))?;
+        if duration < Duration::from_secs(10) {
+            bail!(token_err(&sub.tokens[1], format!("{what}: at least 10s")));
+        }
+        Ok(duration)
+    };
+    // A group of sources, as `trust_pool http`, `crl` and `ocsp` are written: the sources after
+    // the word (from the token `from` on) or as `endpoints` of the block, `refresh`, `max_stale`,
+    // and where it means something (`strict`) `required`.
+    let feed = |line: &Line,
+                from: usize,
+                what: &str,
+                source: &dyn Fn(&Token) -> Result<Source>,
+                strict: bool|
+     -> Result<(Pool, bool)> {
+        let mut read = Pool::default();
+        let mut required = false;
+        for token in &line.tokens[from..] {
+            read.sources.push(source(token)?);
+        }
+        for inner in line.block.as_deref().unwrap_or(&[]) {
+            match inner.name() {
+                "endpoints" if inner.tokens.len() > 1 && inner.block.is_none() => {
+                    for token in &inner.tokens[1..] {
+                        read.sources.push(source(token)?);
+                    }
+                }
+                "refresh" => read.refresh = Some(interval(inner, "refresh")?),
+                "max_stale" => read.max_stale = Some(interval(inner, "max_stale")?),
+                "required" if strict && inner.tokens.len() == 1 && inner.block.is_none() => required = true,
+                // Caddy's `tls { ca <pool> }` of an HTTP pool, with the pool that is files.
+                "tls" if inner.tokens.len() == 1 => {
+                    for line in inner.block.as_deref().unwrap_or(&[]) {
+                        if line.name() != "ca"
+                            || line.tokens.get(1).map(|t| t.text.as_str()) != Some("file")
+                            || line.tokens.len() < 3
+                            || line.block.is_some()
+                        {
+                            bail!(at_err(
+                                &line.at,
+                                format!(
+                                    "{what}: tls: `ca file <PEM files…>` (the authorities its URLs are verified with)"
+                                )
+                            ));
+                        }
+                        for token in &line.tokens[2..] {
+                            read.ca.push(PathBuf::from(static_text(token)?));
+                        }
+                    }
+                    if read.ca.is_empty() {
+                        bail!(at_err(&inner.at, format!("{what}: tls: `ca file <PEM files…>`")));
+                    }
+                }
+                _ => bail!(at_err(
+                    &inner.at,
+                    format!(
+                        "{what}: `endpoints <…>`, `refresh <duration>`, `max_stale <duration>`, `tls {{ ca file <PEM files…> }}`{}",
+                        if strict { ", `required`" } else { "" }
+                    )
+                )),
+            }
+        }
+        Ok((read, required))
+    };
+    let choice = |sub: &Line, yes: &str, no: &str| -> Result<bool> {
+        match sub.tokens.get(1).map(|t| t.text.as_str()) {
+            Some(text) if text == yes && sub.tokens.len() == 2 => Ok(true),
+            Some(text) if text == no && sub.tokens.len() == 2 => Ok(false),
+            _ => bail!(at_err(&sub.at, format!("{}: `{} {yes}|{no}`", sub.name(), sub.name()))),
+        }
+    };
+    let mut mode: Option<Mode> = None;
+    let mut pool: Option<Pool> = None;
+    let mut older = Pool::default();
+    let mut revocation: Option<Revocation> = None;
+    for sub in line.block.as_deref().unwrap_or(&[]) {
+        match sub.name() {
+            "mode" => {
+                let parsed = match &sub.tokens[1..] {
+                    [one] if sub.block.is_none() => Mode::parse(&one.text),
+                    _ => None,
+                };
+                mode = Some(parsed.ok_or_else(|| {
+                    at_err(
+                        &sub.at,
+                        "mode: `mode request|require|verify_if_given|require_and_verify`",
+                    )
+                })?);
+            }
+            "trust_pool" => {
+                if pool.is_some() {
+                    bail!(at_err(&sub.at, "trust_pool is given twice"));
+                }
+                let mut read = Pool::default();
+                let inner = sub.block.as_deref().unwrap_or(&[]);
+                match sub.tokens.get(1).map(|t| t.text.as_str()) {
+                    Some("file") => {
+                        for token in &sub.tokens[2..] {
+                            read.sources.push(file(token)?);
+                        }
+                        for line in inner {
+                            if line.name() != "pem_file" || line.tokens.len() < 2 {
+                                bail!(at_err(&line.at, "trust_pool file: `pem_file <files…>`"));
+                            }
+                            for token in &line.tokens[1..] {
+                                read.sources.push(file(token)?);
+                            }
+                        }
+                    }
+                    Some("inline") if sub.tokens.len() == 2 => {
+                        for line in inner {
+                            if line.name() != "trust_der" || line.tokens.len() < 2 {
+                                bail!(at_err(&line.at, "trust_pool inline: `trust_der <base64 DER>`"));
+                            }
+                            for token in &line.tokens[1..] {
+                                read.sources.push(inline(token)?);
+                            }
+                        }
+                    }
+                    Some("http") => {
+                        read = feed(sub, 2, "trust_pool http", &url, false)?.0;
+                        if read.max_stale.is_some() && read.refresh.is_none() {
+                            bail!(at_err(&sub.at, "trust_pool http: max_stale needs refresh"));
+                        }
+                    }
+                    _ => bail!(at_err(
+                        &sub.at,
+                        "trust_pool: `file <PEM files…>`, `inline { trust_der … }` or `http <URLs…>` (Caddy's pki_root, pki_intermediate and storage are not supported)"
+                    )),
+                }
+                if read.sources.is_empty() {
+                    bail!(at_err(&sub.at, "trust_pool names no certificate"));
+                }
+                pool = Some(read);
+            }
+            // As Caddy wrote it before `trust_pool`.
+            "trusted_ca_cert_file" if sub.tokens.len() > 1 && sub.block.is_none() => {
+                for token in &sub.tokens[1..] {
+                    older.sources.push(file(token)?);
+                }
+            }
+            "trusted_ca_cert" if sub.tokens.len() > 1 && sub.block.is_none() => {
+                for token in &sub.tokens[1..] {
+                    older.sources.push(inline(token)?);
+                }
+            }
+            "revocation" => {
+                if revocation.is_some() || sub.tokens.len() != 1 {
+                    bail!(at_err(&sub.at, "revocation takes a block, once"));
+                }
+                let mut read = Revocation {
+                    crl: None,
+                    ocsp: None,
+                    chain: false,
+                };
+                let either = |token: &Token| -> Result<Source> {
+                    if token.text.contains("://") {
+                        url(token)
+                    } else {
+                        file(token)
+                    }
+                };
+                for line in sub.block.as_deref().unwrap_or(&[]) {
+                    let name = line.name();
+                    match name {
+                        "crl" | "ocsp" => {
+                            let lists = name == "crl";
+                            let slot = if lists { &mut read.crl } else { &mut read.ocsp };
+                            if slot.is_some() {
+                                bail!(at_err(&line.at, format!("revocation: {name} is given twice")));
+                            }
+                            let (feed, required) = feed(line, 1, name, if lists { &either } else { &url }, true)?;
+                            if feed.max_stale.is_some() && !required {
+                                bail!(at_err(
+                                    &line.at,
+                                    format!(
+                                        "{name}: max_stale needs required (without it nothing is refused for want of an answer)"
+                                    )
+                                ));
+                            }
+                            *slot = Some(Checked { feed, required });
+                        }
+                        "check" => read.chain = choice(line, "chain", "leaf")?,
+                        _ => bail!(at_err(
+                            &line.at,
+                            "revocation: `crl [<files or URLs…>] [{ … }]`, `ocsp [<responder URLs…>] [{ … }]`, `check leaf|chain`"
+                        )),
+                    }
+                }
+                if read.crl.is_none() && read.ocsp.is_none() {
+                    bail!(at_err(&sub.at, "revocation names neither: `crl`, `ocsp`"));
+                }
+                revocation = Some(read);
+            }
+            "verifier" | "trusted_leaf_cert" | "trusted_leaf_cert_file" => {
+                bail!(at_err(&sub.at, format!("client_auth: {} is not supported", sub.name())))
+            }
+            other => bail!(at_err(
+                &sub.at,
+                format!("client_auth: {other} is not known (mode, trust_pool, revocation)")
+            )),
+        }
+    }
+    let pool = match pool {
+        Some(pool) if older.sources.is_empty() => pool,
+        Some(_) => bail!(at_err(
+            &line.at,
+            "client_auth: trust_pool and trusted_ca_cert… cannot be combined"
+        )),
+        None => older,
+    };
+    // Caddy's default.
+    let mode = mode.unwrap_or(if pool.sources.is_empty() {
+        Mode::Require
+    } else {
+        Mode::RequireAndVerify
+    });
+    if mode.verifies() && pool.sources.is_empty() {
+        bail!(at_err(
+            &line.at,
+            "client_auth: this mode verifies, and needs a trust_pool"
+        ));
+    }
+    if revocation.is_some() && !mode.verifies() {
+        bail!(at_err(&line.at, "client_auth: revocation needs a mode that verifies"));
+    }
+    Ok(Spec { mode, pool, revocation })
 }
 
 fn static_text(token: &Token) -> Result<String> {
@@ -2908,6 +3207,54 @@ pub fn add_matcher(
             }
             set.matchers.push(Matcher::Protocol(args[0].text.to_ascii_lowercase()));
         }
+        // Caddy's `vars` and `vars_regexp`, for a placeholder: this server has no `vars`
+        // directive, so there are no variables of a request to name.
+        "vars" | "vars_regexp" => {
+            let key = |token: &Token| -> Result<Template> {
+                let text = &token.text;
+                if !(text.starts_with('{') && text.ends_with('}') && text.matches('{').count() == 1) {
+                    bail!(token_err(
+                        token,
+                        format!(
+                            "{kind}: a placeholder is expected, as `{{tls_client_subject}}` (there is no `vars` directive to set variables)"
+                        )
+                    ));
+                }
+                template(token)
+            };
+            if kind == "vars" {
+                let [variable, values @ ..] = args else {
+                    bail!(at_err(at, "vars: `vars <placeholder> <values…>`"));
+                };
+                if values.is_empty() {
+                    bail!(at_err(at, "vars: `vars <placeholder> <values…>`"));
+                }
+                let pair = (key(variable)?, values.iter().map(template).collect::<Result<Vec<_>>>()?);
+                match set.matchers.iter_mut().find_map(|m| match m {
+                    Matcher::Vars(pairs) => Some(pairs),
+                    _ => None,
+                }) {
+                    Some(pairs) => pairs.push(pair),
+                    None => set.matchers.push(Matcher::Vars(vec![pair])),
+                }
+            } else {
+                let (name, variable, pattern) = match args {
+                    [variable, pattern] => (def_name.to_string(), variable, pattern),
+                    [name, variable, pattern] => (name.text.clone(), variable, pattern),
+                    _ => bail!(at_err(at, "vars_regexp: `vars_regexp [<name>] <placeholder> <regexp>`")),
+                };
+                let re =
+                    regex::Regex::new(&pattern.text).map_err(|e| token_err(pattern, format!("invalid regexp: {e}")))?;
+                let one = crate::matcher::VarRegexp::new(&name, key(variable)?, re);
+                match set.matchers.iter_mut().find_map(|m| match m {
+                    Matcher::VarsRegexp(list) => Some(list),
+                    _ => None,
+                }) {
+                    Some(list) => list.push(one),
+                    None => set.matchers.push(Matcher::VarsRegexp(vec![one])),
+                }
+            }
+        }
         "path_regexp" => {
             if set.matchers.iter().any(|m| matches!(m, Matcher::PathRegexp { .. })) {
                 bail!(at_err(at, "path_regexp may appear once per matcher"));
@@ -3302,7 +3649,7 @@ mod tests {
             ),
             (
                 "example.com {\n\ttls {\n\t\tca x\n\t}\n\trespond x\n}\n",
-                "a tls block is not supported",
+                "tls: ca is not supported (a tls block takes client_auth)",
             ),
             ("{\n\temail nope\n}\n:80 {\n}\n", "not an address"),
             (

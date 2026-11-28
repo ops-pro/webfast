@@ -15,12 +15,12 @@ Docker image starts with it.
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Syntax         | blocks, quotes and backticks, comments, `\` line continuation, `{$ENV}` / `{$ENV:default}`, snippets `(name)`, `import <snippet>` / `import <file or glob>`                                                                                                                                                                                    |
 | Global options | `auto_https off|disable_redirects|disable_certs`, `email`, `acme_ca`, `acme_ca_root` (Automatic certificates), `admin off`, `http_port`, `https_port`, `grace_period`, `debug`, `order`, `servers [:port] { trusted_proxies static …, trusted_proxies_strict, client_ip_headers, protocols, strict_sni_host [on|insecure_off], timeouts { read_header, idle }, max_header_size <size> }`, `cache { … }` (Proxy cache), `log_policy { … }` (Log privacy)                                                                           |
-| Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
+| Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); each with or without `{ client_auth { … } }` (Client certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
 | Directives     | `root`, `header` (set, `+`add, `-`delete incl. `-Prefix*`, `?`default, `defer`), `request_header`, `request_body { max_size }`, `redir` (3xx, `permanent`, `temporary`, `html`), `rewrite`, `try_files`, `encode`, `route`, `handle`, `handle_path`, `error`, `respond`, `reverse_proxy`, `file_server`, `rate_limit` (Rate limits), `cache` (Proxy cache)                  |
-| Matchers       | `path`, `path_regexp`, `file` (`root`, `try_files`, `try_policy first_exist`), `not`, `host`, `method`, `header`, `client_ip`, `remote_ip`, `protocol`; inline `*`, `/path`, `@name`                                                                                                                                                           |
+| Matchers       | `path`, `path_regexp`, `file` (`root`, `try_files`, `try_policy first_exist`), `not`, `host`, `method`, `header`, `client_ip`, `remote_ip`, `protocol`, `vars`, `vars_regexp` (on a placeholder); inline `*`, `/path`, `@name`                                                                                                                                                           |
 | reverse_proxy  | upstreams by address or name (resolved at start, refreshed at their TTL), `to`, every `lb_policy` (`random`, `random_choose`, `first`, `round_robin`, `weighted_round_robin`, `least_conn`, `ip_hash`, `client_ip_hash`, `uri_hash`, `query`, `header`, `cookie`), `lb_retries`, `lb_try_duration`, `lb_try_interval`, passive health (`fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`), `flush_interval`, `header_up`, `header_down`, `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth, tls_insecure_skip_verify, tls_except_ports, tls_timeout }`, `https://` and `h2c://` upstreams, HTTP/2 and HTTP/3 to them (Upstreams) |
 | file_server    | `root`, `index`, `hide`, `precompressed`, `pass_thru`, `disable_canonical_uris`                                                                                                                                                                                                                                                                |
-| Placeholders   | `{path}`, `{dir}`, `{file}`, `{query}`, `{uri}`, `{host}`, `{hostport}`, `{method}`, `{scheme}`, `{remote_host}`, `{remote_port}`, `{client_ip}`, `{header.*}`, `{re.<name>.<group>}`, `{file_match.*}`, `{env.*}`, `{err.status_code}`, `{err.status_text}`, `{err.message}` and their `http.*` long forms; `{http.rate_limit.exceeded.name}`; `{http.request.id}` (Log privacy) |
+| Placeholders   | `{path}`, `{dir}`, `{file}`, `{query}`, `{uri}`, `{host}`, `{hostport}`, `{method}`, `{scheme}`, `{remote_host}`, `{remote_port}`, `{client_ip}`, `{header.*}`, `{re.<name>.<group>}`, `{file_match.*}`, `{env.*}`, `{err.status_code}`, `{err.status_text}`, `{err.message}` and their `http.*` long forms; `{http.rate_limit.exceeded.name}`; `{http.request.id}` (Log privacy); `{tls_client_*}` and `{http.request.tls.client.*}` (Client certificates) |
 
 Semantics follow Caddy: the directive order and path-specificity sorting outside `route`, mutually
 exclusive `handle` blocks, deferred `header` operations, `try_files` matching directories only for
@@ -326,7 +326,165 @@ and the account live under `WEB_ACME_DIR` (`/data/acme`; in the image, a volume 
 0600 for the keys. Until a host's certificate is there a handshake for it ends with no
 certificate, as for a name no site serves; a failure keeps what is on disk and is tried again with
 a back-off, never within two minutes. Not done: wildcards (DNS-01), `tls internal`, `tls { … }`
-blocks, on-demand TLS, several replicas sharing one directory.
+blocks other than `client_auth`, on-demand TLS, several replicas sharing one directory.
+
+### Client certificates
+
+`client_auth` in a site's `tls` block asks the clients of that site for a certificate (mutual
+TLS; cargo feature `client-auth`, on by default), as Caddy reads it, with a pool and revocation
+lists that are read again while the server runs, and the authority's OCSP responder asked:
+
+```caddyfile
+api.example.com {
+	tls /etc/tls/api.pem /etc/tls/api.key {
+		client_auth {
+			mode require_and_verify
+			trust_pool http https://pki.example.com/ca.pem {
+				refresh 10m
+				max_stale 24h
+			}
+			revocation {
+				crl https://pki.example.com/ca.crl {
+					refresh 30m
+				}
+				ocsp
+			}
+		}
+	}
+	reverse_proxy app:8080 {
+		header_up X-Client-Subject {tls_client_subject}
+		header_up X-Client-Cert {tls_client_certificate_der_base64}
+	}
+}
+```
+
+| Line | Meaning |
+| ---- | ------- |
+| `mode request` | a certificate is asked for; none is needed, and one shown is not verified |
+| `mode require` | one is needed, and not verified (it still proves its key in the handshake) |
+| `mode verify_if_given` | none is needed; one shown must lead to the pool |
+| `mode require_and_verify` | one is needed and must lead to the pool. The default with a `trust_pool`; without one the default is `require`, as in Caddy |
+| `trust_pool file <PEM files…>` | the certificate authorities, from files (also `file { pem_file <files…> }`); a file written again is read again within a minute |
+| `trust_pool inline { trust_der <base64 DER> }` | written in the Caddyfile |
+| `trust_pool http <URLs…>` | fetched (also `http { endpoints <URLs…> }`), PEM, at most 4 MiB each. Caddy fetches once; so does this, unless `refresh` |
+| `refresh <duration>` in `trust_pool http` | webfast's own: the URLs are fetched again this often (at least `10s`) |
+| `max_stale <duration>` in `trust_pool http` | webfast's own: what a URL gave is trusted this long after its last good answer; unset: until it answers again |
+| `tls { ca file <PEM files…> }` in `trust_pool http`, `crl`, `ocsp` | the certificate authorities the `https://` URLs of that group are verified with, in place of the Mozilla roots built in: for a PKI server under an authority of the organisation's own. Caddy's `tls { ca … }` of an HTTP pool, with the pool that is files. Read at start and at every reload: a file written anew takes hold with `webfast reload`, and one that cannot be read refuses the reload |
+| `trusted_ca_cert_file <files…>`, `trusted_ca_cert <base64 DER>` | the pool as Caddy wrote it before `trust_pool` |
+| `revocation { crl … ocsp … }` | webfast's own: certificates the authority took back, by its lists, its responder, or both. Each is written as `trust_pool http` is, the sources after the word or as `endpoints` of its block |
+| `crl` | the list each certificate names itself (its CRL Distribution Points) is fetched and looked through |
+| `crl <files or URLs…>` | these lists, whatever the certificates name (PEM or DER, a URL's at most 64 MiB); a file written again is read again within a minute. A list rustls does not read (one of version 1) is left out, with an error in the log |
+| `ocsp` | the responder each certificate names (its Authority Information Access) is asked about it |
+| `ocsp <URLs…>` | these responders, asked in turn until one answers |
+| `refresh <duration>` in `crl`, `ocsp` | a list's URL is fetched again this often, and a responder's answer asked for again after this long at the latest (`1h`, at least `10s`) |
+| `required` in `crl`, `ocsp` | a certificate this way says nothing of is refused. Without it — the default — only a certificate called revoked is |
+| `max_stale <duration>` in `crl`, `ocsp` | with `required`: what a URL or responder said last is gone by this long while it says nothing; unset: until its own `nextUpdate` |
+| `check leaf\|chain` in `revocation` | the client's certificate alone is looked up (`leaf`, the default), or the intermediate ones too |
+
+```caddyfile
+revocation {
+	crl                                   # the list the certificate names
+	crl /etc/pki/ca.crl https://pki.example.com/ca.crl
+	crl {
+		endpoints https://pki.example.com/ca.crl
+		refresh 30m
+		max_stale 12h
+		required                          # no usable list: refused
+	}
+	ocsp                                  # the responder the certificate names
+	ocsp http://ocsp.example.com http://ocsp2.example.com
+	ocsp {
+		endpoints http://ocsp.example.com
+		refresh 15m
+		required                          # no answer: refused
+	}
+	check chain
+}
+```
+(One `crl` and one `ocsp` at most; the lines above are the forms each may take.)
+
+- **What fails closed, and what does not.** A pool is what trust rests on: a pool file that
+  cannot be read stops the start, and a reload; a pool URL is asked once before the site takes
+  connections and then every 15 seconds until it answers, and until a pool has a certificate
+  every client certificate is refused. A pool that fails later keeps what it gave last, at
+  most `max_stale` long. Revocation is the other way round by default: a certificate a list or
+  a responder calls revoked is refused, and when a list cannot be had or a responder does not
+  answer the certificate is taken — an outage of the authority's servers does not lock the
+  clients out, at the price that a revoked certificate gets in while it lasts (a warning in
+  the log each time). `required` in `crl` or `ocsp` turns that way of asking strict: no list
+  loaded, a list or an answer past its `nextUpdate`, a certificate that names no list or
+  responder, a responder that says `unknown` or nothing — each refuses the certificate. With
+  both `crl` and `ocsp`, each is asked and judged on its own. A list file named in the
+  configuration that cannot be read still stops the start.
+- **After the handshake.** rustls verifies a certificate inside the handshake and waits for
+  nobody there. The lists the configuration names are loaded beforehand and looked through
+  in the handshake. A responder, and a list a certificate names itself, can only be asked once
+  the certificate is seen: right after the handshake, before the connection's first request.
+  A certificate refused then gets the connection closed, which a client sees as a connection
+  that ends before its answer, not as a failed handshake. The first connection of a
+  certificate waits for the answer (a responder 5 seconds at most, a list 10); the following
+  ones go by what is kept.
+- **OCSP.** The request is a POST of `application/ocsp-request` without a nonce; the answer
+  must be signed by the certificate's issuer or by a certificate the issuer gave for it
+  (`OCSPSigning`, sent along), and be within its `thisUpdate` and `nextUpdate` (five minutes
+  of clock difference are let pass). It is kept by certificate until its `nextUpdate`, and
+  asked for again after `refresh` at the latest, so a revocation shows within `refresh`.
+  While a responder does not answer, a good answer stands until its `nextUpdate` (`max_stale`
+  at most), a revoked one for good, and a certificate without either is asked about again
+  every 15 seconds.
+- **Lists the certificates name.** A list is fetched when the first certificate that names it
+  comes, kept by its URL (64 URLs at most) and fetched again every `refresh`. It must be of
+  the certificate's issuer and signed by it; indirect lists, delta lists and lists of some
+  reasons only are not read, and say nothing.
+- **Addresses from certificates.** With `crl` or `ocsp` without a URL the server calls an
+  address taken from the client's certificate (`http://` or `https://` only) — one the pool
+  verified, so the authority's word. Name the lists or the responders where the server may
+  not call wherever a certificate says.
+- **When a change takes hold.** A pool or list read again applies to the handshakes after it;
+  connections already open are left as they are. That is why a site with `client_auth` resumes
+  no TLS session: every connection is a full handshake that meets the verifier as it is then.
+- **Per site.** The policy is chosen by the name the handshake asks for: the other sites of the
+  port ask nobody for a certificate. A request for a site with `client_auth` is answered only
+  on a connection whose handshake was under the same `client_auth`; over one opened for another
+  site (a browser reusing an HTTP/2 connection, a Host that differs from the SNI) it gets 421
+  and the client asks again on a connection of its own. Sites with the same `client_auth`
+  share a policy and each other's connections.
+- **The certificate in the routes.** `{tls_client_subject}`, `{tls_client_issuer}` (as Caddy
+  prints them: `CN=alice,OU=dev,O=Example`), `{tls_client_serial}` (decimal),
+  `{tls_client_fingerprint}` (SHA-256, hex), `{tls_client_certificate_pem}`,
+  `{tls_client_certificate_der_base64}`, and under their long names also
+  `{http.request.tls.client.public_key}`, `…public_key_sha256` and
+  `…san.dns_names`, `…san.emails`, `…san.ips`, `…san.uris` (all of a kind, comma-separated, or
+  one by its index: `…san.dns_names.0`). Empty when the client showed none. With `mode request`
+  and `require` they describe a certificate nobody verified.
+- **Routes by certificate.** Caddy's matchers `vars` and `vars_regexp` choose a route by what
+  a placeholder holds — the certificate's or any other:
+
+  ```caddyfile
+  @dev vars_regexp {tls_client_subject} (^|,)OU=dev(,|$)
+  @deploy vars {tls_client_fingerprint} 3f6c…e1 9b0a…77
+  respond @deploy "ok"
+  reverse_proxy @dev app:8080
+  respond 403
+  ```
+
+  `vars <placeholder> <values…>` fits when the placeholder holds one of the values (which may
+  hold placeholders themselves); `vars_regexp [<name>] <placeholder> <regexp>` when it fits the
+  regexp, whose groups are then in `{re.<name>.<group>}` as a `path_regexp`'s are. Several
+  `vars` lines in one matcher are alternatives, as in Caddy; so are several `vars_regexp`. The
+  first argument is a placeholder in braces: this server has no `vars` directive, so there are
+  no request variables to name.
+- **Known limitation: no HTTP/3.** Over QUIC, rustls and quinn take the TLS configuration before
+  the name of the site is known, so a certificate cannot be asked for one site and not for the
+  others. Until the libraries can (rustls 0.24 has the means, quinn's part is not released yet)
+  a site with `client_auth` is served over HTTP/1.1 and HTTP/2 only: it sends no `Alt-Svc`, and
+  a request for it that comes over HTTP/3 gets 421. The other sites of the port keep HTTP/3.
+- Not read: `verifier` (Caddy's `leaf` verifier), `trusted_leaf_cert…`, the pools `pki_root`,
+  `pki_intermediate` and `storage`; in the `tls` block of a group anything but `ca file`
+  (`insecure_skip_verify`, `server_name`, the other pools). Each is an error at
+  start, not a setting passed by. Of OCSP: no nonce, no responder trusted by a certificate of
+  the configuration's own (only the issuer's signature or its delegate's), and no stapled
+  answer from the client.
 
 ### Upstreams
 
@@ -881,9 +1039,13 @@ Those an answer shows are checked by `compat/`:
   not modification time and size; there is no
   `Last-Modified`.
 - Automatic HTTPS obtains certificates by HTTP-01 or TLS-ALPN-01 only (no DNS-01, so no
-  wildcards), has no `tls internal`, no `tls { … }` block, no on-demand TLS, and orders one
+  wildcards), has no `tls internal`, no `tls { … }` block but for `client_auth`, no on-demand TLS, and orders one
   certificate at a time; a host whose certificate is not there yet gets no certificate at all in a
   handshake (Caddy serves none either, but answers plain HTTP meanwhile).
+- `client_auth` (Client certificates): the pool sources are `file`, `inline` and `http`, with
+  `refresh`, `max_stale` and `revocation` as webfast's own; a site with it has no HTTP/3 and
+  resumes no TLS session; and a request for it over a connection opened for another site gets
+  421 where Caddy, with `strict_sni_host` on, answers 403.
 - `reverse_proxy` balances over addresses, not names: an upstream name with several addresses is
   as many servers for `lb_policy` and the health settings (Caddy: one upstream, the dialler
   trying its addresses in turn). With every server down the request gets 503, as in Caddy; a name

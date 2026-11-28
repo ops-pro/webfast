@@ -92,7 +92,8 @@ Cargo features, all on by default (docs/extensions.md): `mimalloc` (the allocato
 `examples/bench.rs`), `proxy-cache` (`cache` and `WEB_PROXY_CACHE_MEMORY`, src/cache.rs),
 `rate-limit` (`rate_limit` and `WEB_MAX_UPSTREAM_REQUESTS_PER_IP`, src/ratelimit.rs), `jwt`
 (`WEB_JWT_CONFIG`, src/jwt), `bot-auth` (`WEB_BOT_AUTH_CONFIG`, src/botauth.rs; it needs `jwt`),
-`api-firewall` (`WEB_API_FIREWALL_CONFIG`, src/apifw),
+`api-firewall` (`WEB_API_FIREWALL_CONFIG`, src/apifw), `client-auth` (`client_auth` in a site's
+`tls` block, src/client_auth.rs),
 `compress-files` (`WEB_COMPRESSED_FILES_MEMORY`, src/variants.rs) and `acme` (certificates
 obtained for the sites without `tls` files, `WEB_ACME_DIR`, src/acme;
 without a feature its directive and variables stop the startup with an error that

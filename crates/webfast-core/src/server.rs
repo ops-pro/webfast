@@ -58,6 +58,14 @@ pub struct ServerState {
     /// The extensions' hooks (src/extensions.rs): the checks before the routes, and those bound to
     /// upstreams for the proxies.
     hooks: &'static Hooks,
+    /// The sites' `client_auth` policies (src/client_auth.rs), replaced by a reload; `None`: no
+    /// site has one, and a handshake goes on with the port's configuration without a look at them.
+    #[cfg(feature = "client-auth")]
+    policies: arc_swap::ArcSwapOption<crate::client_auth::Policies>,
+    /// The port's TLS configuration, for the handshakes of the sites without a policy when
+    /// others have one.
+    #[cfg(feature = "client-auth")]
+    tls_config: Option<Arc<rustls::ServerConfig>>,
 }
 
 /// A port's sites, and whose word on the client's address is taken.
@@ -86,6 +94,12 @@ pub struct ConnState {
     pinned: Option<Arc<Routing>>,
     /// The routing's generation `info.trusted` was worked out with.
     generation: u64,
+    /// The `client_auth` the connection's handshake was under, and the certificate the client
+    /// showed in it (src/client_auth.rs).
+    #[cfg(feature = "client-auth")]
+    auth: Option<Arc<crate::client_auth::Spec>>,
+    #[cfg(feature = "client-auth")]
+    client: Option<Arc<crate::client_auth::ClientCert>>,
 }
 
 impl ConnState {
@@ -107,6 +121,16 @@ impl ConnState {
             sni: self.info.sni.clone(),
             ja4: self.info.ja4,
         })
+    }
+
+    /// Whether the connection's handshake was under `spec`: a site with `client_auth` answers
+    /// only such a connection. One opened for another name (a site with no policy, or another
+    /// one), or HTTP/3, which asks for no certificate, was not.
+    #[cfg(feature = "client-auth")]
+    fn authenticated_under(&self, spec: &Arc<crate::client_auth::Spec>) -> bool {
+        self.auth
+            .as_ref()
+            .is_some_and(|auth| Arc::ptr_eq(auth, spec) || **auth == **spec)
     }
 
     /// Whether a route of the routing this connection's requests take may send Early Hints.
@@ -194,7 +218,30 @@ impl ServerState {
             info,
             pinned,
             generation,
+            #[cfg(feature = "client-auth")]
+            auth: None,
+            #[cfg(feature = "client-auth")]
+            client: None,
         })
+    }
+
+    /// A new TLS connection whose handshake was under a site's `client_auth`, with the
+    /// certificate the client showed.
+    #[cfg(feature = "client-auth")]
+    fn connection_authenticated(
+        self: &Arc<Self>,
+        remote: SocketAddr,
+        sni: Option<&str>,
+        ja4: Option<crate::ja4::Ja4>,
+        auth: Arc<crate::client_auth::Spec>,
+        client: Option<Arc<crate::client_auth::ClientCert>>,
+    ) -> Arc<ConnState> {
+        let mut conn = self.connection_tls(remote, sni, ja4);
+        if let Some(conn) = Arc::get_mut(&mut conn) {
+            conn.auth = Some(auth);
+            conn.client = client;
+        }
+        conn
     }
 
     /// With WEB_RELOAD=drain, when `conn` is to close after a reload (src/guard.rs `Retire`).
@@ -436,12 +483,28 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
                 Some(response) => Way::Ready(response),
                 None => Way::Chain(site.routes.clone(), site.errors.clone()),
             };
+            // `client_auth`: `Some` for a site that has one, and whether this connection's
+            // handshake was under it.
+            #[cfg(feature = "client-auth")]
+            let guarded = site
+                .client_auth
+                .as_ref()
+                .map(|spec| connection.authenticated_under(spec));
+            #[cfg(not(feature = "client-auth"))]
+            let guarded: Option<bool> = None;
             // The log's two enums by value: no count on the site touched.
-            (conn, client_ip, site.log.as_deref().copied(), way, routing.generation)
+            (
+                conn,
+                client_ip,
+                site.log.as_deref().copied(),
+                way,
+                routing.generation,
+                guarded,
+            )
         })
     };
     let state = &connection.state;
-    let Some((conn, client_ip, log, way, generation)) = picked else {
+    let Some((conn, client_ip, log, way, generation, guarded)) = picked else {
         // Like Caddy: a host no site serves gets an empty 200.
         let mut response = Response::new(crate::body::empty());
         if misdirected {
@@ -453,6 +516,17 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
         common_headers(state, version, &mut response);
         return (response, None);
     };
+    // A site with `client_auth` answers only a connection whose handshake was under its policy:
+    // one opened for another name and reused for this host, or HTTP/3, gets 421, and the client
+    // asks again on a connection of its own. The certificate goes with the request, for the
+    // placeholders, the checks and the modules.
+    let misdirected = misdirected || (!internal && guarded == Some(false));
+    #[cfg(feature = "client-auth")]
+    if guarded == Some(true)
+        && let Some(client) = &connection.client
+    {
+        parts.extensions.insert(client.clone());
+    }
     // The request's id (src/reqid.rs), when a line may name it: the site logs, or a check may.
     // In the request's extensions for the checks, the modules and `{http.request.id}`.
     let id = (log.is_some() || state.hooks.ids).then(|| crate::reqid::RequestId::next(&parts.headers, conn.trusted));
@@ -567,6 +641,10 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
         response = connect_answer(state, version, response);
     }
     common_headers(state, version, &mut response);
+    // HTTP/3 asks for no client certificate (src/client_auth.rs): not offered for such a site.
+    if guarded.is_some() {
+        response.headers_mut().remove(http::header::ALT_SVC);
+    }
     let status = response.status().as_u16();
     let log = match (log, info) {
         (Some(log), Some(info)) => Some(Logged::new(log, info, status)),
@@ -725,6 +803,9 @@ struct Port {
     shape: Shape,
     state: Arc<ServerState>,
     resolver: Option<Arc<CertResolver>>,
+    /// What the `client_auth` policies of a reload are built over.
+    #[cfg(feature = "client-auth")]
+    base: Option<crate::client_auth::Base>,
 }
 
 /// What a port was started with that only a restart can change: its listening sockets, TLS or
@@ -843,6 +924,10 @@ impl Running {
             anyhow::bail!("the ports changed ({old_ports:?} to {new_ports:?}); restart to listen on others");
         }
         let mut placed = Vec::new();
+        // The `client_auth` policies of each port's new sites, in the order of `placed`: read (and
+        // their URLs asked) now, so that a file that cannot be read stops the reload.
+        #[cfg(feature = "client-auth")]
+        let mut policies = Vec::new();
         for server in servers {
             let i = ports.iter().position(|p| *p == server.port).expect("the same ports");
             let what = self.ports[i].shape.differences(&Shape::of(&server));
@@ -854,8 +939,26 @@ impl Running {
                 (Some(specs), Some(_)) => Some(CertResolver::read(specs, &tls::provider())?),
                 _ => None,
             };
+            #[cfg(feature = "client-auth")]
+            policies.push(match &self.ports[i].base {
+                Some(base) => {
+                    let previous = self.ports[i].state.policies.load_full();
+                    crate::client_auth::Policies::build(
+                        server
+                            .sites
+                            .iter()
+                            .map(|site| (site.hosts.as_slice(), site.client_auth.as_ref())),
+                        base,
+                        previous.as_deref(),
+                    )
+                    .await?
+                }
+                None => None,
+            });
             placed.push((i, server, certificates));
         }
+        #[cfg(feature = "client-auth")]
+        let mut policies = policies.into_iter();
         // The ready answers of the new sites, worked out on every CPU before anything changes.
         let tls_of: Vec<bool> = placed.iter().map(|(i, ..)| self.ports[*i].shape.tls).collect();
         let (placed, ready) = tokio::task::spawn_blocking(move || {
@@ -874,6 +977,10 @@ impl Running {
             let state = &port.state;
             let generation = state.routing.load().generation + 1;
             let named = proxied(&server.sites);
+            // Before the routing: a handshake that finds the new policy and a request that finds
+            // the old site is answered 421 and comes again, never let in under the wrong one.
+            #[cfg(feature = "client-auth")]
+            state.policies.store(policies.next().flatten().map(Arc::new));
             let old = state.routing.swap(Arc::new(Routing::new(
                 server.sites,
                 server.trusted_proxies,
@@ -1081,6 +1188,10 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
     let bound_port = tcp_addr.port();
 
     let mut acceptor = None;
+    #[cfg(feature = "client-auth")]
+    let mut base = None;
+    #[cfg(feature = "client-auth")]
+    let mut tls_config = None;
     let mut quic_resolver = None;
     let mut port_resolver = None;
     let mut host_check = None;
@@ -1102,16 +1213,44 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
         // resolver answers it only for a host with a challenge up.
         #[cfg(feature = "acme")]
         alpn.push(crate::acme::challenge::ALPN);
-        let config = tls::server_config(resolver.clone(), &alpn, false, ticket_keys.clone())?;
+        let config = Arc::new(tls::server_config(
+            resolver.clone(),
+            &alpn,
+            false,
+            ticket_keys.clone(),
+            None,
+        )?);
+        #[cfg(feature = "client-auth")]
+        {
+            tls_config = Some(config.clone());
+            base = Some(crate::client_auth::Base {
+                resolver: resolver.clone(),
+                alpn: alpn.iter().map(|protocol| protocol.to_vec()).collect(),
+            });
+        }
         // For the life of the process (a reload changes the certificates through the resolver, not
         // this): borrowed by every connection, cloned by none.
-        let leaked: &'static TlsAcceptor = Box::leak(Box::new(TlsAcceptor::from(Arc::new(config))));
+        let leaked: &'static TlsAcceptor = Box::leak(Box::new(TlsAcceptor::from(config)));
         acceptor = Some(leaked);
         if protocols.h3 {
             quic_resolver = Some(resolver);
         }
     }
     let state_tls = acceptor.is_some();
+    #[cfg(feature = "client-auth")]
+    let policies = match &base {
+        Some(base) => {
+            crate::client_auth::Policies::build(
+                sites
+                    .iter()
+                    .map(|site| (site.hosts.as_slice(), site.client_auth.as_ref())),
+                base,
+                None,
+            )
+            .await?
+        }
+        None => None,
+    };
     let named = proxied(&sites);
     let mut state = ServerState {
         routing: ArcSwap::from_pointee(Routing::new(
@@ -1130,10 +1269,14 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
         host_check,
         max_header: limits.max_header,
         hooks,
+        #[cfg(feature = "client-auth")]
+        policies: arc_swap::ArcSwapOption::new(policies.map(Arc::new)),
+        #[cfg(feature = "client-auth")]
+        tls_config,
     };
     let mut quic_endpoint = None;
     if let Some(resolver) = quic_resolver {
-        let tls_config = tls::server_config(resolver, &[b"h3"], true, None)?;
+        let tls_config = tls::server_config(resolver, &[b"h3"], true, None, None)?;
         let quic_crypto =
             quinn::crypto::rustls::QuicServerConfig::try_from(tls_config).context("QUIC TLS configuration")?;
         let mut quic_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
@@ -1220,6 +1363,8 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
         shape,
         state,
         resolver: port_resolver,
+        #[cfg(feature = "client-auth")]
+        base,
     });
     Ok(())
 }
@@ -1367,16 +1512,72 @@ async fn accept_loop(
                 Some(acceptor) => {
                     // The handshake reads the ClientHello through `Recorded`, which keeps a copy of
                     // those first bytes for the client's fingerprint (src/ja4.rs).
-                    let accepting = acceptor.accept(crate::ja4::Recorded::new(stream));
-                    let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_secs(10), accepting).await else {
+                    let recorded = crate::ja4::Recorded::new(stream);
+                    // With `client_auth` on a site of the port, the configuration is chosen once
+                    // the ClientHello has named the site (src/client_auth.rs).
+                    #[cfg(feature = "client-auth")]
+                    let (mut stream, policy) = match state.policies.load_full() {
+                        Some(policies) => {
+                            let accepting = accept_under(&policies, state.tls_config.as_ref(), recorded);
+                            let Ok(Some(accepted)) = tokio::time::timeout(Duration::from_secs(10), accepting).await
+                            else {
+                                return;
+                            };
+                            accepted
+                        }
+                        None => {
+                            let accepting = acceptor.accept(recorded);
+                            let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(10), accepting).await else {
+                                return;
+                            };
+                            (stream, None)
+                        }
+                    };
+                    #[cfg(not(feature = "client-auth"))]
+                    let Ok(Ok(mut stream)) =
+                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(recorded)).await
+                    else {
                         return;
                     };
+                    // `ocsp`: the authority's responder is asked about the certificate before
+                    // anything is served; one it took back gets the connection closed.
+                    #[cfg(feature = "client-auth")]
+                    if let Some(policy) = policy.as_ref().filter(|policy| policy.asks_after()) {
+                        let chain = stream.get_ref().1.peer_certificates().unwrap_or_default().to_vec();
+                        if let Err(why) = policy.status(&chain).await {
+                            tracing::debug!(client = %remote, why = %why, "client certificate refused after the handshake");
+                            let closing = tokio::io::AsyncWriteExt::shutdown(&mut stream);
+                            let _ = tokio::time::timeout(Duration::from_secs(1), closing).await;
+                            return;
+                        }
+                    }
                     let ja4 = stream.get_mut().0.fingerprint();
                     let mode = match stream.get_ref().1.alpn_protocol() {
                         Some(b"h2") => Mode::Http2,
                         _ if protocols.h1 => Mode::Http1,
                         _ => return,
                     };
+                    #[cfg(feature = "client-auth")]
+                    let conn = match policy {
+                        Some(policy) => {
+                            let session = &stream.get_ref().1;
+                            let verified = policy.spec().mode.verifies();
+                            let client = session
+                                .peer_certificates()
+                                .and_then(|chain| chain.first())
+                                .and_then(|cert| crate::client_auth::ClientCert::parse(cert, verified))
+                                .map(Arc::new);
+                            state.connection_authenticated(
+                                remote,
+                                session.server_name(),
+                                ja4,
+                                policy.spec().clone(),
+                                client,
+                            )
+                        }
+                        None => state.connection_tls(remote, stream.get_ref().1.server_name(), ja4),
+                    };
+                    #[cfg(not(feature = "client-auth"))]
                     let conn = state.connection_tls(remote, stream.get_ref().1.server_name(), ja4);
                     let ends = ends(&conn);
                     serve_connection(
@@ -1411,6 +1612,55 @@ async fn accept_loop(
                 }
             }
         });
+    }
+}
+
+/// A TLS handshake on a port where a site has `client_auth`: once the ClientHello is read, it
+/// goes on with the configuration of the policy of the site it names, or with the port's own
+/// (`plain`) when that site has none. With the stream, the policy it was under. `None`: the
+/// handshake failed.
+#[cfg(feature = "client-auth")]
+async fn accept_under<IO>(
+    policies: &crate::client_auth::Policies,
+    plain: Option<&Arc<rustls::ServerConfig>>,
+    io: IO,
+) -> Option<(
+    tokio_rustls::server::TlsStream<IO>,
+    Option<Arc<crate::client_auth::Policy>>,
+)>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io)
+        .await
+        .ok()?;
+    let policy = {
+        let hello = start.client_hello();
+        // TLS-ALPN-01 (src/acme): the CA's validation handshake shows no certificate.
+        #[cfg(feature = "acme")]
+        let challenge = hello.alpn().is_some_and(crate::acme::challenge::offers_challenge);
+        #[cfg(not(feature = "acme"))]
+        let challenge = false;
+        if challenge {
+            None
+        } else {
+            policies.for_name(hello.server_name()).cloned()
+        }
+    };
+    let config = match &policy {
+        Some(policy) => policy.config(),
+        None => plain?.clone(),
+    };
+    match start.into_stream(config).await {
+        Ok(stream) => Some((stream, policy)),
+        Err(error) => {
+            // A client without a certificate, or with one that is not taken: as common as a
+            // scanner where a certificate is asked for, so not above debug.
+            if policy.is_some() {
+                tracing::debug!(error = %error, "TLS handshake with client_auth failed");
+            }
+            None
+        }
     }
 }
 

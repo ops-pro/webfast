@@ -60,6 +60,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 walkdir = "2"
 webpki-roots = "1"
+# Client certificates read for the placeholders, revocation lists checked when loaded
+# (src/client_auth.rs); already in the build with rcgen (acme).
+x509-parser = "0.18"
 zstd = "0.14"
 
 [profile.release]

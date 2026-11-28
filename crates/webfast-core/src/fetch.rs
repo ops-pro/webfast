@@ -22,6 +22,22 @@ pub fn client() -> Result<Client> {
     Ok(hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https))
 }
 
+/// A client that verifies the servers it asks with `roots` alone, not the Mozilla roots: for
+/// what an organisation serves under a certificate authority of its own.
+pub fn client_trusting(roots: rustls::RootCertStore) -> Result<Client> {
+    let tls = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .context("TLS for the server's own requests")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https))
+}
+
 /// A response, read whole.
 pub struct Fetched {
     pub status: StatusCode,
@@ -39,11 +55,31 @@ pub async fn get(client: &Client, uri: &Uri, headers: &HeaderMap, limit: usize, 
 /// POST `form` (`application/x-www-form-urlencoded`, already encoded) to `uri`; the body at most
 /// `limit` bytes, everything within `timeout`.
 pub async fn post_form(client: &Client, uri: &Uri, form: String, limit: usize, timeout: Duration) -> Result<Fetched> {
-    let mut request = http::Request::post(uri.clone()).body(Full::new(Bytes::from(form)))?;
-    request.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
+    post(
+        client,
+        uri,
+        "application/x-www-form-urlencoded",
+        Bytes::from(form),
+        limit,
+        timeout,
+    )
+    .await
+}
+
+/// POST `body` of the type `content_type` to `uri`; the answer's body at most `limit` bytes,
+/// everything within `timeout`.
+pub async fn post(
+    client: &Client,
+    uri: &Uri,
+    content_type: &'static str,
+    body: Bytes,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Fetched> {
+    let mut request = http::Request::post(uri.clone()).body(Full::new(body))?;
+    request
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     send(client, request, "POST", limit, timeout).await
 }
 

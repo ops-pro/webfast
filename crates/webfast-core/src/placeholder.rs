@@ -70,6 +70,96 @@ enum Var {
     RateLimitZone,
     /// `{http.request.id}`: the id the request's log lines carry (src/reqid.rs).
     RequestId,
+    /// `{http.request.tls.client.*}`: of the certificate the client showed (src/client_auth.rs);
+    /// empty without one.
+    #[cfg(feature = "client-auth")]
+    Client(ClientField),
+}
+
+/// What of a client's certificate a placeholder gives, under Caddy's names.
+#[cfg(feature = "client-auth")]
+#[derive(Debug, Clone, Copy)]
+enum ClientField {
+    Fingerprint,
+    PublicKey,
+    PublicKeySha256,
+    Issuer,
+    Serial,
+    Subject,
+    Pem,
+    DerBase64,
+    /// The subject alternative names of a kind: all of them, comma-separated, or the one at an
+    /// index (`san.dns_names.0`).
+    DnsNames(Option<usize>),
+    Emails(Option<usize>),
+    Ips(Option<usize>),
+    Uris(Option<usize>),
+}
+
+#[cfg(feature = "client-auth")]
+impl ClientField {
+    /// `key`: what follows `http.request.tls.client.`.
+    fn parse(key: &str) -> Option<ClientField> {
+        Some(match key {
+            "fingerprint" => ClientField::Fingerprint,
+            "public_key" => ClientField::PublicKey,
+            "public_key_sha256" => ClientField::PublicKeySha256,
+            "issuer" => ClientField::Issuer,
+            "serial" => ClientField::Serial,
+            "subject" => ClientField::Subject,
+            "certificate_pem" => ClientField::Pem,
+            "certificate_der_base64" => ClientField::DerBase64,
+            other => {
+                let rest = other.strip_prefix("san.")?;
+                let (kind, index) = match rest.split_once('.') {
+                    Some((kind, index)) => (kind, Some(index.parse().ok()?)),
+                    None => (rest, None),
+                };
+                match kind {
+                    "dns_names" => ClientField::DnsNames(index),
+                    "emails" => ClientField::Emails(index),
+                    "ips" => ClientField::Ips(index),
+                    "uris" => ClientField::Uris(index),
+                    _ => return None,
+                }
+            }
+        })
+    }
+
+    fn write(self, cert: &crate::client_auth::ClientCert, out: &mut String) {
+        fn list<T: std::fmt::Display>(items: &[T], index: Option<usize>, out: &mut String) {
+            use std::fmt::Write as _;
+            match index {
+                Some(index) => {
+                    if let Some(item) = items.get(index) {
+                        let _ = write!(out, "{item}");
+                    }
+                }
+                None => {
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{item}");
+                    }
+                }
+            }
+        }
+        match self {
+            ClientField::Fingerprint => out.push_str(&cert.fingerprint),
+            ClientField::PublicKey => out.push_str(&crate::client_auth::hex(&cert.public_key)),
+            ClientField::PublicKeySha256 => out.push_str(&cert.public_key_sha256()),
+            ClientField::Issuer => out.push_str(&cert.issuer),
+            ClientField::Serial => out.push_str(&cert.serial),
+            ClientField::Subject => out.push_str(&cert.subject),
+            ClientField::Pem => out.push_str(&cert.pem()),
+            ClientField::DerBase64 => out.push_str(&cert.der_base64()),
+            ClientField::DnsNames(index) => list(&cert.dns_names, index, out),
+            ClientField::Emails(index) => list(&cert.emails, index, out),
+            ClientField::Ips(index) => list(&cert.ips, index, out),
+            ClientField::Uris(index) => list(&cert.uris, index, out),
+        }
+    }
 }
 
 /// A template that is a client address and nothing else.
@@ -258,6 +348,8 @@ fn var_of(key: &str) -> Option<Var> {
                 format!("http.matchers.file.{rest}")
             } else if let Some(rest) = other.strip_prefix("err.") {
                 format!("http.error.{rest}")
+            } else if let Some(rest) = other.strip_prefix("tls_client_") {
+                format!("http.request.tls.client.{rest}")
             } else {
                 other.to_string()
             }
@@ -299,6 +391,16 @@ fn var_of(key: &str) -> Option<Var> {
                 Var::Regexp {
                     name: name.to_string(),
                     group: group.to_string(),
+                }
+            } else if let Some(rest) = other.strip_prefix("http.request.tls.client.") {
+                #[cfg(feature = "client-auth")]
+                {
+                    Var::Client(ClientField::parse(rest)?)
+                }
+                #[cfg(not(feature = "client-auth"))]
+                {
+                    let _ = rest;
+                    return None;
                 }
             } else {
                 Var::Env(other.strip_prefix("env.")?.to_string())
@@ -401,6 +503,16 @@ fn write_value(var: &Var, ctx: &Ctx, out: &mut String) {
             }
         }
         Var::RateLimitZone => out.push_str(ctx.error.as_ref().and_then(|e| e.zone.as_deref()).unwrap_or("")),
+        #[cfg(feature = "client-auth")]
+        Var::Client(field) => {
+            if let Some(cert) = ctx
+                .req
+                .extensions
+                .get::<std::sync::Arc<crate::client_auth::ClientCert>>()
+            {
+                field.write(cert, out);
+            }
+        }
     }
 }
 

@@ -16,6 +16,8 @@ pub mod botauth;
 pub mod cache;
 pub mod caddyfile;
 pub mod checkfile;
+#[cfg(feature = "client-auth")]
+pub mod client_auth;
 pub mod config;
 pub mod date;
 pub mod dns;

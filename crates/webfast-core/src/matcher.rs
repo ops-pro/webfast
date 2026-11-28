@@ -41,9 +41,39 @@ pub enum Matcher {
     ClientIp(Vec<IpNet>),
     RemoteIp(Vec<IpNet>),
     Protocol(String),
+    /// `vars`: a placeholder and the values it may have; any one pair fitting is enough, as in
+    /// Caddy.
+    Vars(Vec<(Template, Vec<Template>)>),
+    /// `vars_regexp`: a placeholder and the regexp its value must fit; any one is enough.
+    VarsRegexp(Vec<VarRegexp>),
     /// `handle_errors <codes>`: the failure being handled has one of these statuses (inclusive
     /// ranges; `4xx` is 400–499).
     ErrorStatus(Vec<(u16, u16)>),
+}
+
+/// One `vars_regexp`: what it captured is under `name`, as a `path_regexp`'s is.
+#[derive(Debug, Clone)]
+pub struct VarRegexp {
+    pub name: Arc<str>,
+    pub key: Template,
+    pub re: Regex,
+    pub names: Arc<[(String, usize)]>,
+}
+
+impl VarRegexp {
+    pub fn new(name: &str, key: Template, re: Regex) -> VarRegexp {
+        let names: Vec<(String, usize)> = re
+            .capture_names()
+            .enumerate()
+            .filter_map(|(i, n)| n.map(|n| (n.to_string(), i)))
+            .collect();
+        VarRegexp {
+            name: Arc::from(name),
+            key,
+            re,
+            names: names.into(),
+        }
+    }
 }
 
 impl MatcherSet {
@@ -92,6 +122,8 @@ impl Matcher {
             | Matcher::ClientIp(_)
             | Matcher::RemoteIp(_)
             | Matcher::Protocol(_)
+            | Matcher::Vars(_)
+            | Matcher::VarsRegexp(_)
             | Matcher::ErrorStatus(_) => false,
         }
     }
@@ -126,6 +158,28 @@ impl Matcher {
                     },
                 );
                 true
+            }
+            Matcher::Vars(pairs) => pairs.iter().any(|(key, values)| {
+                let value = key.render(ctx);
+                values.iter().any(|expected| expected.render(ctx) == value)
+            }),
+            Matcher::VarsRegexp(list) => {
+                for one in list {
+                    let value = one.key.render(ctx);
+                    let Some(caps) = one.re.captures(&value) else { continue };
+                    let mut groups = Vec::with_capacity(one.re.captures_len());
+                    groups.extend(caps.iter().map(|g| g.map(|m| (m.start(), m.end()))));
+                    ctx.set_regexp(
+                        one.name.clone(),
+                        RegexCaptures {
+                            text: Some(value),
+                            groups: groups.into_boxed_slice(),
+                            names: one.names.clone(),
+                        },
+                    );
+                    return true;
+                }
+                false
             }
             Matcher::Not(sets) => !sets.iter().any(|s| s.matches(ctx)),
             Matcher::File(file) => file.matches(ctx),

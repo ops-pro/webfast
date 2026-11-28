@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Client certificates: `client_auth` in a site's `tls` block, as Caddy reads it (`mode`,
+`trust_pool file | inline | http`), and what is webfast's own — a pool fetched again every
+`refresh`, and `revocation`, which asks the authority's lists (`crl`) and responder (`ocsp`),
+named in the Caddyfile or by the certificates themselves, and reads them again while the server
+runs. The certificate is in `{tls_client_subject}`, `{tls_client_fingerprint}` and the other
+`{http.request.tls.client.*}` placeholders (docs/configuration.md, Client certificates).
+
+The matchers `vars` and `vars_regexp`, as Caddy has them, for a placeholder: a route chosen by a
+client certificate's subject, fingerprint or names, or by anything else a placeholder holds.
+
+Worth knowing:
+
+- A site with `client_auth` is served over HTTP/1.1 and HTTP/2 only: it sends no `Alt-Svc`,
+  and a request for it over HTTP/3 gets 421. rustls and quinn cannot yet choose a TLS
+  configuration by the name of the site over QUIC; HTTP/3 comes when they can.
+- `revocation` refuses a certificate that is called revoked; when a list cannot be had or a
+  responder does not answer, the certificate is taken, unless that `crl` or `ocsp` is
+  `required`.
+- A responder, and a list a certificate names, are asked after the handshake (rustls verifies
+  inside it and waits for nobody): a certificate refused then gets its connection closed
+  before the first request.
+- The URLs of a pool, of the lists and of the responders are verified with the Mozilla roots
+  built in; `tls { ca file … }` in the group names the authorities of a PKI server under an
+  authority of the organisation's own.
+- Such a site resumes no TLS session, so that a certificate revoked or an authority taken out
+  is refused from the next connection on.
+- A `tls` line with a block was an error at start, and now loads when the block holds
+  `client_auth` alone.
+- For code written against `webfast-core`: `config::Site` has `client_auth`;
+  `tls::server_config` takes a client certificate verifier; a request of a client that showed
+  a certificate carries it in its extensions (`Arc<client_auth::ClientCert>`).
+- The default build has one more feature, `client-auth`, and one more direct dependency,
+  `x509-parser` (already in the build with `acme`).
+
 ## 0.1.10 — 2026-11-14
 
 The upstreams of `reverse_proxy` over TLS and in every version of HTTP Caddy speaks to them —
