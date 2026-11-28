@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.11 — 2026-11-28
 
 Client certificates: `client_auth` in a site's `tls` block, as Caddy reads it (`mode`,
 `trust_pool file | inline | http`), and what is webfast's own — a pool fetched again every
@@ -35,6 +35,8 @@ Worth knowing:
   a certificate carries it in its extensions (`Arc<client_auth::ClientCert>`).
 - The default build has one more feature, `client-auth`, and one more direct dependency,
   `x509-parser` (already in the build with `acme`).
+- The dependencies are at their newest compatible versions (hyper 1.13, zstd with libzstd
+  1.6.0 among them), and jsonschema, which the API firewall validates with, is 0.63.
 
 ## 0.1.10 — 2026-11-14
 

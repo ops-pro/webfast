@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "webfast"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2376,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "webfast-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "ahash",
  "anyhow",
