@@ -36,7 +36,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "rcgen", "time"] }
 ipnet = "2"
-jsonschema = { version = "0.60", default-features = false }
+jsonschema = { version = "0.63", default-features = false }
 libc = "0.2"
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "checked-decode"] }
