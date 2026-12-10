@@ -380,7 +380,7 @@ fn agent(name: &str, config: &AgentConfig, base: &Path) -> Result<Agent> {
     };
     Ok(Agent {
         name: Arc::from(name),
-        value: HeaderValue::from_str(name).map_err(|_| anyhow!("its name is not a header value"))?,
+        value: HeaderValue::from_bytes(name.as_bytes()).map_err(|_| anyhow!("its name is not a header value"))?,
         host,
         keys: Arc::new(Keys::new(name.to_string(), source, set, cache_duration, fetch_timeout)),
     })

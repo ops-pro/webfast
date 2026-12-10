@@ -158,7 +158,7 @@ impl FileServer {
                     response
                         .headers_mut()
                         .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-                    if let Ok(value) = HeaderValue::from_str(&location) {
+                    if let Ok(value) = HeaderValue::from_bytes(location.as_bytes()) {
                         response.headers_mut().insert(LOCATION, value);
                     }
                     return ctx.respond(response);

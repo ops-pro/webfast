@@ -109,7 +109,7 @@ impl Server {
         Server {
             name: name.text.clone(),
             addr,
-            host: http::HeaderValue::from_str(name.text.as_str())
+            host: http::HeaderValue::from_bytes(name.text.as_str().as_bytes())
                 .unwrap_or_else(|_| http::HeaderValue::from_static("")),
             link: crate::upstream_link::Link::default(),
             authority,
@@ -397,7 +397,9 @@ impl Upstreams {
         let made = server.set_cookie.get_or_init(|| {
             let value = server.cookie_value(secret);
             let field = |flags: &str| {
-                let field = http::HeaderValue::from_str(&format!("{name}={value}; Path=/; HttpOnly{flags}")).ok()?;
+                let field =
+                    http::HeaderValue::from_bytes(format!("{name}={value}; Path=/; HttpOnly{flags}").as_bytes())
+                        .ok()?;
                 // Shared from the start: each response's copy is a reference count.
                 drop(field.clone());
                 Some(field)

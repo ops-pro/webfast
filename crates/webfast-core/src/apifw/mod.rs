@@ -353,7 +353,7 @@ impl ApiFirewall {
         let mut response = Response::new(empty());
         *response.status_mut() = status;
         if api.reason_header
-            && let Ok(value) = HeaderValue::from_str(&violation.reason)
+            && let Ok(value) = HeaderValue::from_bytes(violation.reason.as_bytes())
         {
             response.headers_mut().insert("apifw-validation-status", value);
         }

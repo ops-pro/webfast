@@ -71,7 +71,7 @@ pub fn offers_challenge<'a>(mut alpn: impl Iterator<Item = &'a [u8]>) -> bool {
 /// The challenge certificate (RFC 8737 §3): self-signed for `host` alone, with the critical
 /// `acmeIdentifier` extension holding the SHA-256 of the key authorization.
 pub(crate) fn alpn_key(host: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, String> {
-    let key_pair = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| e.to_string())?;
     let mut params = rcgen::CertificateParams::new(vec![host.to_string()]).map_err(|e| e.to_string())?;
     params
         .custom_extensions

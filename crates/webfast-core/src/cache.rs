@@ -124,7 +124,7 @@ impl Configured {
         let status = |forced: bool, stored: bool| {
             let fwd = if forced { "request" } else { "uri-miss" };
             let stored = if stored { "; stored" } else { "" };
-            HeaderValue::from_str(&format!("{}; fwd={fwd}{stored}", settings.name)).ok()
+            HeaderValue::from_bytes(format!("{}; fwd={fwd}{stored}", settings.name).as_bytes()).ok()
         };
         Configured {
             miss_status: [

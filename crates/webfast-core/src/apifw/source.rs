@@ -154,7 +154,7 @@ impl Source {
                 let mut headers = HeaderMap::new();
                 for (name, value) in &c.headers {
                     let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| anyhow!("spec header {name:?}"))?;
-                    let value = HeaderValue::from_str(&expand(value)?)
+                    let value = HeaderValue::from_bytes(expand(value)?.as_bytes())
                         .map_err(|_| anyhow!("spec header {name}: not a valid value"))?;
                     headers.insert(name, value);
                 }
@@ -233,7 +233,7 @@ impl Source {
                 let mut request = http::Request::get(path.as_str()).body(crate::body::empty())?;
                 *request.headers_mut() = self.conditional(seen);
                 if let Some(host) = host
-                    && let Ok(value) = HeaderValue::from_str(host)
+                    && let Ok(value) = HeaderValue::from_bytes(host.as_bytes())
                 {
                     request.headers_mut().insert(http::header::HOST, value);
                 }

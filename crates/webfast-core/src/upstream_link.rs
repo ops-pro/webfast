@@ -195,7 +195,7 @@ impl Outgoing {
         let mut headers = parts.headers;
         if !headers.contains_key(HOST)
             && let Some(authority) = parts.uri.authority()
-            && let Ok(host) = HeaderValue::from_str(authority.as_str())
+            && let Ok(host) = HeaderValue::from_bytes(authority.as_str().as_bytes())
         {
             headers.insert(HOST, host);
         }

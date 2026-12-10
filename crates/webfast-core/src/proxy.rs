@@ -663,7 +663,7 @@ impl ReverseProxy {
         if let Some(host) = host {
             headers.insert(HOST, host.clone());
         } else if !headers.contains_key(HOST)
-            && let Ok(value) = HeaderValue::from_str(ctx.hostport())
+            && let Ok(value) = HeaderValue::from_bytes(ctx.hostport().as_bytes())
         {
             headers.insert(HOST, value);
         }
@@ -974,7 +974,7 @@ fn forwarded_headers(ctx: &Ctx, headers: &mut HeaderMap) {
         Some(prior) if trusted => Some(prior.clone()),
         _ => match ctx.req.headers.get(http::header::HOST) {
             Some(field) if field.as_bytes() == ctx.hostport().as_bytes() => Some(field.clone()),
-            _ => HeaderValue::from_str(ctx.hostport()).ok(),
+            _ => HeaderValue::from_bytes(ctx.hostport().as_bytes()).ok(),
         },
     };
     if let Some(host) = host {

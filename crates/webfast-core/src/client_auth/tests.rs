@@ -42,7 +42,9 @@ fn a_certificate_is_read_into_what_the_placeholders_give() {
         .subject_alt_names
         .push(SanType::URI("spiffe://example.test/alice".try_into().unwrap()));
     params.serial_number = Some(rcgen::SerialNumber::from(4711u64));
-    let cert = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    let cert = params
+        .self_signed(&KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+        .unwrap();
     let read = ClientCert::parse(cert.der(), true).unwrap();
     assert_eq!(read.subject, "CN=alice,O=Example\\, Inc.");
     assert_eq!(read.issuer, read.subject);
@@ -93,7 +95,7 @@ impl Authority {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.distinguished_name.push(rcgen::DnType::CommonName, name);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.self_signed(&key).unwrap();
         Authority {
             pem: cert.pem(),
@@ -109,7 +111,7 @@ impl Authority {
 
     /// A client's certificate that names `responder` as where to ask about it.
     fn client_naming(&self, serial: u64, responder: Option<&str>) -> Shown {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(vec!["client.test".to_string()]).unwrap();
         params.serial_number = Some(SerialNumber::from(serial));
         if let Some(responder) = responder {
@@ -163,7 +165,7 @@ struct Port {
 impl Port {
     fn new(authority: &Authority) -> Port {
         let dir = tempfile::tempdir().unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
             .signed_by(&key, &authority.issuer)
@@ -555,7 +557,7 @@ impl Authority {
     /// A certificate of the authority's for a responder, with its key; `signing`: whether it
     /// is given for signing answers.
     fn delegate(&self, signing: bool) -> (CertificateDer<'static>, Vec<u8>) {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.distinguished_name.push(rcgen::DnType::CommonName, "responder");
         if signing {
@@ -573,7 +575,7 @@ impl Authority {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.distinguished_name.push(rcgen::DnType::CommonName, name);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         Authority {
             pem: cert.pem(),
@@ -943,7 +945,7 @@ async fn responders_are_asked_in_turn_and_none_is_needed_unless_required() {
 impl Authority {
     /// A client's certificate that names `list` as where its revocation list is.
     fn client_listed(&self, serial: u64, list: &str) -> Vec<CertificateDer<'static>> {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(vec!["client.test".to_string()]).unwrap();
         params.serial_number = Some(SerialNumber::from(serial));
         params.crl_distribution_points = vec![rcgen::CrlDistributionPoint {
@@ -1050,7 +1052,7 @@ async fn lists_and_responders_stop_nobody_for_want_of_an_answer_unless_required(
 /// `endpoint`, over TLS: the server's certificate is of `authority`, for `localhost`.
 async fn secure_endpoint(authority: &Authority, answer: Arc<Mutex<(u16, String)>>) -> http::Uri {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = CertificateParams::new(vec!["localhost".to_string()])
         .unwrap()
         .signed_by(&key, &authority.issuer)

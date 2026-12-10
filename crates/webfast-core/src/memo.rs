@@ -46,7 +46,7 @@ fn every_preference() -> Vec<(u16, String)> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let mut headers = HeaderMap::new();
-                if let Ok(header) = HeaderValue::from_str(&value) {
+                if let Ok(header) = HeaderValue::from_bytes(value.as_bytes()) {
                     headers.insert(ACCEPT_ENCODING, header);
                 }
                 let signature = AcceptEncoding::parse(&headers).signature();

@@ -283,7 +283,7 @@ async fn request(
     parts.version = Version::HTTP_3;
     if !parts.headers.contains_key(HOST)
         && let Some(authority) = parts.uri.authority()
-        && let Ok(value) = HeaderValue::from_str(authority.as_str())
+        && let Ok(value) = HeaderValue::from_bytes(authority.as_str().as_bytes())
     {
         parts.headers.insert(HOST, value);
     }

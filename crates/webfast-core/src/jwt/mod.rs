@@ -771,13 +771,13 @@ impl JwtAuth {
         let mut headers =
             Vec::with_capacity(provider.claim_headers.len() + usize::from(provider.payload_header.is_some()));
         if let Some(name) = &provider.payload_header
-            && let Ok(value) = HeaderValue::from_str(parsed.payload)
+            && let Ok(value) = HeaderValue::from_bytes(parsed.payload.as_bytes())
         {
             headers.push((name.clone(), value));
         }
         for (name, path) in &provider.claim_headers {
             if let Some(value) = claim_value(claims, path)
-                && let Ok(value) = HeaderValue::from_str(&value)
+                && let Ok(value) = HeaderValue::from_bytes(value.as_bytes())
             {
                 headers.push((name.clone(), value));
             }
@@ -897,7 +897,8 @@ fn challenges(resource: Option<&Resource>, scopes: &[String]) -> Result<[HeaderV
     if let Some(resource) = resource {
         more.push_str(&format!(", resource_metadata=\"{}\"", resource.metadata_url()));
     }
-    let value = |text: String| HeaderValue::from_str(&text).map_err(|_| anyhow!("not a header value: {text:?}"));
+    let value =
+        |text: String| HeaderValue::from_bytes(text.as_bytes()).map_err(|_| anyhow!("not a header value: {text:?}"));
     Ok([
         value(match more.strip_prefix(", ") {
             Some(parameters) => format!("Bearer {parameters}"),

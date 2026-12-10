@@ -3012,7 +3012,7 @@ fn parse_cache_options(block: &[Line], settings: &mut crate::cache::Settings) ->
                     bail!(at_err(&sub.at, "cache: `default_cache_control <value>`"));
                 }
                 settings.default_cache_control = Some(
-                    http::HeaderValue::from_str(&text)
+                    http::HeaderValue::from_bytes(text.as_bytes())
                         .map_err(|_| at_err(&sub.at, "cache: default_cache_control is not a header value"))?,
                 );
             }

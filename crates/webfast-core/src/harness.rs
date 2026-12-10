@@ -160,7 +160,7 @@ fn parse(bytes: &[u8]) -> Option<Response> {
     for line in lines {
         let (name, value) = line.split_once(':')?;
         let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
-        let value = HeaderValue::from_str(value.trim()).ok()?;
+        let value = HeaderValue::from_bytes(value.trim().as_bytes()).ok()?;
         if name == http::header::TRANSFER_ENCODING && value.as_bytes().eq_ignore_ascii_case(b"chunked") {
             chunked = true;
         }

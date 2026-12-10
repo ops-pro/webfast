@@ -842,7 +842,7 @@ impl Value {
     pub fn new(template: Template) -> Result<Value, String> {
         match template.as_static() {
             Some(text) => {
-                let Ok(value) = HeaderValue::from_str(&text) else {
+                let Ok(value) = HeaderValue::from_bytes(text.as_bytes()) else {
                     return Err(format!("invalid header value {text:?}"));
                 };
                 if text.bytes().all(|b| b == b'\t' || (32..127).contains(&b)) {
@@ -857,7 +857,9 @@ impl Value {
     fn get(&self, ctx: Option<&Ctx>) -> Option<HeaderValue> {
         match self {
             Value::Static(value) => Some(value.clone()),
-            Value::Dynamic(template) => template.with_rendered(ctx?, |text| HeaderValue::from_str(text).ok()),
+            Value::Dynamic(template) => {
+                template.with_rendered(ctx?, |text| HeaderValue::from_bytes(text.as_bytes()).ok())
+            }
         }
     }
 }
