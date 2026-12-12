@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.12 — 2026-12-12
+
+The dependencies, and nothing a configuration has to change for: two of them changed what the
+same code does, and webfast does what it did.
+
+Worth knowing:
+
+- `http` 1.6 refuses a header value beyond ASCII made from a string. Such values are made from
+  bytes now wherever the text comes from the configuration, a request or a token, so
+  `header X-Title "Café ✓"`, a placeholder or a JWT claim with such text, and a request
+  filter's rule with such a `header` work as before.
+- `rcgen` 0.14.11 makes P-384 keys by default. The certificate of the ACME TLS-ALPN challenge
+  is P-256 as it was.
+- The modules are [webfast-modules 0.1.5](https://github.com/ops-pro/webfast-modules/releases/tag/v0.1.5),
+  the same change there.
+- The dependencies are at their newest compatible versions: rustls 0.23.49 with aws-lc-rs 1.20,
+  hyper 1.13.1, tokio 1.54.2, http 1.6, instant-acme 0.8.6 among them.
+- Still waiting for the libraries' releases: client certificates and WebSocket over HTTP/3.
+
 ## 0.1.11 — 2026-11-28
 
 Client certificates: `client_auth` in a site's `tls` block, as Caddy reads it (`mode`,
