@@ -2345,14 +2345,18 @@ impl Config {
     /// The sets of servers of every `reverse_proxy` that has one (a name, several upstreams, or
     /// health settings), for the DNS thread (src/dns.rs).
     pub fn upstream_sets(&self) -> Vec<Arc<crate::upstreams::Set>> {
-        fn walk(routes: &[Route], out: &mut Vec<Arc<crate::upstreams::Set>>) {
+        self.proxies()
+            .iter()
+            .filter_map(|proxy| proxy.servers.set().cloned())
+            .collect()
+    }
+
+    /// Every `reverse_proxy` of the configuration, for the health checker (src/health.rs).
+    pub fn proxies(&self) -> Vec<Arc<ReverseProxy>> {
+        fn walk(routes: &[Route], out: &mut Vec<Arc<ReverseProxy>>) {
             for route in routes {
                 match &route.handler {
-                    Handler::Proxy(proxy) => {
-                        if let Some(set) = proxy.servers.set() {
-                            out.push(set.clone());
-                        }
-                    }
+                    Handler::Proxy(proxy) => out.push(proxy.clone()),
                     Handler::Subroute(list) => walk(list, out),
                     _ => {}
                 }
@@ -2473,6 +2477,20 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
     let mut unhealthy_status = Vec::new();
     let mut unhealthy_latency = None;
     let mut unhealthy_request_count = 0usize;
+    // Active health checks: on with `health_uri` or `health_port`, as in Caddy.
+    let mut health_uri: Option<http::uri::PathAndQuery> = None;
+    let mut health_port: Option<u16> = None;
+    let mut health_interval = Duration::from_secs(30);
+    let mut health_timeout = Duration::from_secs(5);
+    let mut health_passes = 1u32;
+    let mut health_fails = 1u32;
+    let mut health_method = http::Method::GET;
+    let mut health_request_body = bytes::Bytes::new();
+    let mut health_headers = http::HeaderMap::new();
+    let mut health_status: Vec<(u16, u16)> = Vec::new();
+    let mut health_body: Option<regex::bytes::Regex> = None;
+    // The first `health_*` option written, to name when none of them turns the checks on.
+    let mut health_written: Option<&Line> = None;
     let mut resolvers: Option<Vec<std::net::SocketAddr>> = None;
     let mut header_up = Vec::new();
     let mut header_down = Vec::new();
@@ -2548,12 +2566,104 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
             }
             "unhealthy_latency" => unhealthy_latency = Some(duration(sub)?).filter(|d| !d.is_zero()),
             "unhealthy_request_count" => unhealthy_request_count = number(sub)? as usize,
-            name if name.starts_with("health_") => bail!(at_err(
+            "health_follow_redirects" | "health_upstream" => bail!(at_err(
                 &sub.at,
                 format!(
-                    "reverse_proxy: {name} is not supported (active health checks; the passive ones are: fail_duration, max_fails, unhealthy_status, unhealthy_latency, unhealthy_request_count)"
+                    "reverse_proxy: {} is not supported (a check asks the upstream itself, at health_port if set, and takes a redirect for what health_status says of its code)",
+                    sub.name()
                 )
             )),
+            name if name.starts_with("health_") => {
+                health_written.get_or_insert(sub);
+                match name {
+                    "health_uri" => {
+                        let text = one_arg(sub)?;
+                        if !text.starts_with('/') {
+                            bail!(at_err(
+                                &sub.at,
+                                "health_uri takes a path, with a query if any: /healthz"
+                            ));
+                        }
+                        health_uri = Some(
+                            http::uri::PathAndQuery::try_from(text.as_str())
+                                .map_err(|e| at_err(&sub.at, format!("health_uri: {e}")))?,
+                        );
+                    }
+                    "health_port" => {
+                        health_port = Some(
+                            one_arg(sub)?
+                                .parse::<u16>()
+                                .ok()
+                                .filter(|port| *port != 0)
+                                .ok_or_else(|| at_err(&sub.at, "health_port takes a port"))?,
+                        );
+                    }
+                    "health_interval" | "health_timeout" => {
+                        let term = duration(sub)?;
+                        if term.is_zero() {
+                            bail!(at_err(&sub.at, format!("{name} takes a duration over 0")));
+                        }
+                        if name == "health_interval" {
+                            health_interval = term;
+                        } else {
+                            health_timeout = term;
+                        }
+                    }
+                    "health_passes" | "health_fails" => {
+                        let count = number(sub)?;
+                        if count == 0 {
+                            bail!(at_err(&sub.at, format!("{name} takes a number of 1 or more")));
+                        }
+                        if name == "health_passes" {
+                            health_passes = count;
+                        } else {
+                            health_fails = count;
+                        }
+                    }
+                    "health_method" => {
+                        health_method = http::Method::from_bytes(one_arg(sub)?.to_ascii_uppercase().as_bytes())
+                            .map_err(|_| at_err(&sub.at, "health_method takes a method: GET, HEAD"))?;
+                    }
+                    "health_request_body" => health_request_body = bytes::Bytes::from(one_arg(sub)?),
+                    "health_status" => {
+                        if args.is_empty() {
+                            bail!(at_err(
+                                &sub.at,
+                                "health_status takes status codes (`200`) or classes (`2xx`)"
+                            ));
+                        }
+                        for t in args {
+                            health_status.push(parse_status_range(t)?);
+                        }
+                    }
+                    "health_body" => {
+                        health_body = Some(
+                            regex::bytes::Regex::new(&one_arg(sub)?)
+                                .map_err(|e| at_err(&sub.at, format!("health_body: {e}")))?,
+                        );
+                    }
+                    "health_headers" => {
+                        for inner in sub.block.as_deref().unwrap_or(&[]) {
+                            let name = http::HeaderName::from_bytes(inner.name().as_bytes()).map_err(|_| {
+                                at_err(
+                                    &inner.at,
+                                    format!("health_headers: {:?} is not a header name", inner.name()),
+                                )
+                            })?;
+                            let values = &inner.tokens[1..];
+                            if values.is_empty() {
+                                bail!(at_err(&inner.at, "health_headers: a header takes a value"));
+                            }
+                            for t in values {
+                                let value = http::HeaderValue::from_bytes(static_text(t)?.as_bytes())
+                                    .map_err(|_| token_err(t, "health_headers: not a header value"))?;
+                                health_headers.append(name.clone(), value);
+                            }
+                        }
+                    }
+                    _ => bail!(at_err(&sub.at, format!("reverse_proxy: unsupported option {name:?}"))),
+                }
+            }
             // Responses are always streamed as they arrive (the same as `flush_interval -1`).
             "flush_interval" => {
                 parse_duration(&one_arg(sub)?).map_err(|e| at_err(&sub.at, e))?;
@@ -2729,7 +2839,39 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
         unhealthy_latency,
         unhealthy_request_count,
     });
-    let servers = Upstreams::new(names, policy, fallback, passive, resolvers, None);
+    let health = match (health_uri, health_port) {
+        (None, None) => {
+            if let Some(written) = health_written {
+                bail!(at_err(
+                    &written.at,
+                    format!(
+                        "reverse_proxy: {} without health_uri or health_port, which turn the health checks on",
+                        written.name()
+                    )
+                ));
+            }
+            None
+        }
+        (uri, port) => Some(crate::upstreams::Active {
+            uri: uri.unwrap_or_else(|| http::uri::PathAndQuery::from_static("/")),
+            port,
+            interval: health_interval,
+            timeout: health_timeout,
+            passes: health_passes,
+            fails: health_fails,
+            method: health_method,
+            request_body: health_request_body,
+            headers: health_headers,
+            status: health_status,
+            body: health_body,
+        }),
+    };
+    // With checks even one literal address is a server that can be down.
+    let servers = if health.is_some() {
+        Upstreams::set_of(names, policy, fallback, passive, resolvers, None)
+    } else {
+        Upstreams::new(names, policy, fallback, passive, resolvers, None)
+    };
     // The scheme of an upstream sets the transport all of them share, so the schemes cannot be
     // mixed (as Caddy): `https://` turns TLS on, `h2c://` makes the versions `h2c 2`.
     let written = |scheme| schemes.contains(&Some(scheme));
@@ -2807,6 +2949,7 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
         tls_server_name,
         links,
         client,
+        health,
     })
 }
 
@@ -3503,6 +3646,53 @@ mod tests {
         assert!(matches!(&matchers[..], [Matcher::ErrorStatus(r)] if r == &[(404, 404), (500, 599)]));
         assert!(errors[1].matcher.is_none(), "the catch-all last");
         assert_eq!(names(&site.routes), ["respond"], "error blocks are not in the chain");
+    }
+
+    #[test]
+    fn health_checks_are_on_with_a_uri_or_a_port() {
+        let proxy = |options: &str| -> Result<Arc<ReverseProxy>> {
+            let config = compile_text(&format!(
+                ":8080 {{\n\treverse_proxy 127.0.0.1:9000 {{\n{options}\t}}\n}}\n"
+            ))?;
+            Ok(config.proxies().remove(0))
+        };
+        let plain = proxy("").unwrap();
+        assert!(plain.health.is_none() && plain.servers.set().is_none());
+        let checked = proxy("\t\thealth_port 9001\n").unwrap();
+        let active = checked.health.as_ref().unwrap();
+        assert_eq!(
+            (
+                active.uri.as_str(),
+                active.port,
+                active.interval,
+                active.timeout,
+                active.passes,
+                active.fails
+            ),
+            ("/", Some(9001), Duration::from_secs(30), Duration::from_secs(5), 1, 1)
+        );
+        assert!(
+            checked.servers.set().is_some(),
+            "one address, and a server that can be down"
+        );
+        let full = proxy("\t\thealth_uri /up?x=1\n\t\thealth_interval 2s\n\t\thealth_timeout 1s\n\t\thealth_passes 3\n\t\thealth_fails 2\n\t\thealth_method head\n\t\thealth_status 2xx 301\n\t\thealth_body ok\n").unwrap();
+        let active = full.health.as_ref().unwrap();
+        assert_eq!(
+            (active.uri.as_str(), active.method.as_str(), &active.status[..]),
+            ("/up?x=1", "HEAD", &[(200, 299), (301, 301)][..])
+        );
+        for (options, says) in [
+            ("\t\thealth_interval 5s\n", "without health_uri or health_port"),
+            ("\t\thealth_uri healthz\n", "takes a path"),
+            ("\t\thealth_uri /up\n\t\thealth_fails 0\n", "1 or more"),
+            ("\t\thealth_uri /up\n\t\thealth_body (\n", "health_body"),
+            ("\t\thealth_uri /up\n\t\thealth_follow_redirects\n", "not supported"),
+            ("\t\thealth_uri /up\n\t\thealth_upstream 10.0.0.1:80\n", "not supported"),
+            ("\t\thealth_uri /up\n\t\thealth_nothing 1\n", "unsupported option"),
+        ] {
+            let error = proxy(options).err().unwrap_or_else(|| panic!("{options}")).to_string();
+            assert!(error.contains(says), "{options}: {error}");
+        }
     }
 
     #[test]

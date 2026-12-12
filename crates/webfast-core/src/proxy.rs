@@ -94,6 +94,9 @@ pub struct ReverseProxy {
     /// `client` is all it needs.
     pub links: Option<Arc<Links>>,
     pub client: HttpClient,
+    /// The active health checks (`health_*`, src/health.rs); `None`: no server is asked on the
+    /// proxy's own.
+    pub health: Option<crate::upstreams::Active>,
 }
 
 /// Whether a (lowercase) field name is hop-by-hop (Caddy's list): never forwarded in either
@@ -577,6 +580,33 @@ impl ReverseProxy {
             },
             None => sent.await.map_err(|failed| failed.error),
         }
+    }
+
+    /// A health check's request to `server` (src/health.rs), up to the head of the answer: by
+    /// the transport the requests go by, with the Host of the upstream as written unless
+    /// `health_headers` names another.
+    pub(crate) async fn probe(
+        &self,
+        server: &Server,
+        active: &crate::upstreams::Active,
+    ) -> Result<Response<Incoming>, String> {
+        let mut headers = active.headers.clone();
+        if !headers.contains_key(http::header::HOST) {
+            headers.insert(http::header::HOST, server.host.clone());
+        }
+        if !headers.contains_key(http::header::USER_AGENT) {
+            headers.insert(
+                http::header::USER_AGENT,
+                HeaderValue::from_static("webfast-healthcheck"),
+            );
+        }
+        let out = Outgoing {
+            method: active.method.clone(),
+            path_and_query: Some(active.uri.clone()),
+            headers,
+            body: crate::body::full(active.request_body.clone()),
+        };
+        self.send(server, out, None).await.map_err(|failed| failed.error)
     }
 
     /// One attempt: `out` to `server`, by the pooled client in plain HTTP/1.1 or over one of the

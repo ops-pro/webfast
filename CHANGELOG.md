@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+Active health checks of the upstreams, as Caddy has them: `health_uri` or `health_port` in a
+`reverse_proxy` has the proxy ask every server each `health_interval`, and pass by one that
+fails `health_fails` checks in a row until `health_passes` in a row succeed
+(docs/configuration.md, Active health checks).
+
+Worth knowing:
+
+- `health_uri`, `health_port`, `health_interval` (30s), `health_timeout` (5s), `health_passes`,
+  `health_fails`, `health_method`, `health_request_body`, `health_headers`, `health_status` and
+  `health_body` were errors at start, and now load. `health_follow_redirects` and
+  `health_upstream` still are errors.
+- A check goes by the proxy's own transport (TLS, HTTP/2, HTTP/3). The passive settings
+  (`fail_duration` and the rest) work beside the checks: a server is chosen when neither calls
+  it down.
+- After a reload every server is taken for up until its first check ends, as at start.
+- For code written against webfast-core: `proxy::ReverseProxy` has `health`;
+  `upstreams::Active`, `Upstreams::set_of`, `Server::checked` and `is_unhealthy`;
+  `config::Config::proxies`; the module `health`.
+
 ## 0.1.12 — 2026-12-12
 
 The dependencies, and nothing a configuration has to change for: two of them changed what the

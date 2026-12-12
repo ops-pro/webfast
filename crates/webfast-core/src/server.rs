@@ -905,6 +905,7 @@ impl Running {
         }
         // The new configuration's upstream names, resolved before it is taken (src/dns.rs).
         crate::dns::begin(&config)?;
+        crate::health::begin(&config);
         #[cfg(feature = "acme")]
         let acme = config.acme.clone();
         let Config {

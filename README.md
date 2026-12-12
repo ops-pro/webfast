@@ -33,7 +33,7 @@ redirects to HTTPS, the site is served from memory with the precompressed files 
   ([How it compares](#how-it-compares)).
 - **The application sees only what it should.** The dynamic paths are proxied with streaming
   (server-sent events as they come), WebSocket, retries and balancing over several instances
-  (every `lb_policy` of Caddy, passive health, names resolved in the background), and a client's
+  (every `lb_policy` of Caddy, passive and active health, names resolved in the background), and a client's
   requests at the upstreams are counted and bounded. Headers that name the client are accepted
   only from the proxies you trust, so the application cannot be fed a made-up address.
 - **Safe without configuration.** Connection limits per address, header, idle and stall

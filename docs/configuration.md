@@ -18,7 +18,7 @@ Docker image starts with it.
 | Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); each with or without `{ client_auth { … } }` (Client certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
 | Directives     | `root`, `header` (set, `+`add, `-`delete incl. `-Prefix*`, `?`default, `defer`), `request_header`, `request_body { max_size }`, `redir` (3xx, `permanent`, `temporary`, `html`), `rewrite`, `try_files`, `encode`, `route`, `handle`, `handle_path`, `error`, `respond`, `reverse_proxy`, `file_server`, `rate_limit` (Rate limits), `cache` (Proxy cache)                  |
 | Matchers       | `path`, `path_regexp`, `file` (`root`, `try_files`, `try_policy first_exist`), `not`, `host`, `method`, `header`, `client_ip`, `remote_ip`, `protocol`, `vars`, `vars_regexp` (on a placeholder); inline `*`, `/path`, `@name`                                                                                                                                                           |
-| reverse_proxy  | upstreams by address or name (resolved at start, refreshed at their TTL), `to`, every `lb_policy` (`random`, `random_choose`, `first`, `round_robin`, `weighted_round_robin`, `least_conn`, `ip_hash`, `client_ip_hash`, `uri_hash`, `query`, `header`, `cookie`), `lb_retries`, `lb_try_duration`, `lb_try_interval`, passive health (`fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`), `flush_interval`, `header_up`, `header_down`, `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth, tls_insecure_skip_verify, tls_except_ports, tls_timeout }`, `https://` and `h2c://` upstreams, HTTP/2 and HTTP/3 to them (Upstreams) |
+| reverse_proxy  | upstreams by address or name (resolved at start, refreshed at their TTL), `to`, every `lb_policy` (`random`, `random_choose`, `first`, `round_robin`, `weighted_round_robin`, `least_conn`, `ip_hash`, `client_ip_hash`, `uri_hash`, `query`, `header`, `cookie`), `lb_retries`, `lb_try_duration`, `lb_try_interval`, passive health (`fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`), active health checks (`health_uri`, `health_port`, `health_interval`, `health_timeout`, `health_passes`, `health_fails`, `health_method`, `health_request_body`, `health_headers`, `health_status`, `health_body`), `flush_interval`, `header_up`, `header_down`, `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth, tls_insecure_skip_verify, tls_except_ports, tls_timeout }`, `https://` and `h2c://` upstreams, HTTP/2 and HTTP/3 to them (Upstreams) |
 | file_server    | `root`, `index`, `hide`, `precompressed`, `pass_thru`, `disable_canonical_uris`                                                                                                                                                                                                                                                                |
 | Placeholders   | `{path}`, `{dir}`, `{file}`, `{query}`, `{uri}`, `{host}`, `{hostport}`, `{method}`, `{scheme}`, `{remote_host}`, `{remote_port}`, `{client_ip}`, `{header.*}`, `{re.<name>.<group>}`, `{file_match.*}`, `{env.*}`, `{err.status_code}`, `{err.status_text}`, `{err.message}` and their `http.*` long forms; `{http.rate_limit.exceeded.name}`; `{http.request.id}` (Log privacy); `{tls_client_*}` and `{http.request.tls.client.*}` (Client certificates) |
 
@@ -525,6 +525,12 @@ reverse_proxy app-1:8080 app-2:8080 app-3:8080 {
 | `unhealthy_status <codes…>`                            | responses that count as failures, codes (`502`) or classes (`5xx`), besides a connection that failed                                                                                                                                                                                                          |
 | `unhealthy_latency <d>`                                | a response whose headers took longer counts as a failure                                                                                                                                                                                                                                                      |
 | `unhealthy_request_count <n>`                          | a server with this many requests under way — a WebSocket tunnel is one until it closes — is not chosen (0: no limit; with `fail_duration` set)                                                                                                                                                                |
+| `health_uri <path>`, `health_port <port>` | active health checks on, with either: every server is asked `GET <path>` (`/` with `health_port` alone), at its own port or at `health_port` of the same address, and is passed by while the checks call it down |
+| `health_interval <d>`, `health_timeout <d>` | a check every `health_interval` (30s), the first at start and after a reload; one that has no answer, body read, within `health_timeout` (5s) has failed |
+| `health_fails <n>`, `health_passes <n>` | failed checks in a row that take a server out (1), and passed checks in a row that bring it back (1) |
+| `health_status <codes…>` | the statuses that pass, codes (`200`) or classes (`2xx`); unset: any under 400, a redirect too (it is not followed) |
+| `health_body <regexp>` | the body must match (at most 1 MiB of it is read) |
+| `health_method <method>`, `health_request_body <text>`, `health_headers { <name> <value…> }` | the check's request, in place of a `GET` with no body. Its Host is the upstream as written (`app-1:8080`) unless `health_headers` has one; its User-Agent is `webfast-healthcheck` unless named there |
 | `stream_timeout <d>` | a WebSocket tunnel is closed this long after it opened, with a Close frame (0, the default: never) |
 | `stream_close_delay <d>` | after a reload the tunnels opened under the configuration it replaced are closed with a Close frame, each at a moment of its own within this long, so that their clients come back spread over it (`0`: at once); unset: a reload closes, at once, only the tunnels to an upstream that the port's new configuration no longer names (the instance was taken out), and leaves the others open |
 | `https://host[:port]` upstreams, `transport http { tls }` | TLS to the upstreams (port 443 for `https://` without one). The scheme sets the transport of the whole proxy: `https://`, `http://` and `h2c://` upstreams cannot be mixed, and a port, 443 too, says nothing without a scheme. Any `tls_*` option turns TLS on as well |
@@ -541,6 +547,41 @@ The hashes are rendezvous hashes: a key stays on its server while that server is
 keys of a server that went down change hands. A down server is passed by; with every server down
 the request is refused with 503 (`handle_errors` applies). A `reverse_proxy` with one literal
 address and no health settings pays nothing for any of this (docs/performance.md, Upstreams).
+
+#### Active health checks
+
+```caddyfile
+reverse_proxy app-1:8080 app-2:8080 {
+	health_uri /healthz
+	health_interval 5s
+	health_timeout 2s
+	health_fails 2
+	health_passes 2
+	health_status 2xx
+}
+```
+
+As Caddy has them: on with `health_uri` or `health_port`, the proxy itself asks every server —
+every address of a name on its own — each `health_interval`, whether requests come or not, so a
+server that went down is found before a client meets it, and one that came back is used again
+without a request risked on it. A check goes the way the requests go: over TLS, HTTP/2 or
+HTTP/3 as the transport says, with the transport's certificates and timeouts for the
+connection; `health_timeout` bounds the check as a whole.
+
+- The checks and the passive settings are kept apart, and a server is chosen when neither calls
+  it down: `fail_duration` still takes a server out for what the requests met between two
+  checks. A check that brings a server back forgets those failures.
+- Until the first round of checks ends — at start, and after a reload, which starts the
+  servers' health anew — every server is taken for up, as in Caddy. With one literal address
+  the proxy still has a server that can be down: 503 while its checks fail.
+- A server going out and coming back is logged (`upstream unhealthy: its health check failed`
+  at warn, with the reason; `upstream healthy again` at info); each failed check at debug.
+- A WebSocket tunnel open to a server that then fails its checks stays open: the checks
+  decide where new requests go.
+- Not read: `health_follow_redirects` (a redirect is answered by `health_status`, and passes
+  when none is set) and `health_upstream` (a check asks the upstream's own address, at
+  `health_port` if set); both are errors at start. With `tls_server_name` holding a
+  placeholder a check has no request to fill it from and asks for the upstream's own name.
 
 #### TLS to the upstream
 
@@ -648,7 +689,7 @@ Caddy's directive has more. What is read, what is meant to come, and what is not
 | `handle_response [<matcher>] { … }` with `status` and `header` response matchers, `replace_status`, `copy_response`, `copy_response_headers`                                                                                                                                       |
 | WebSocket over HTTP/3 (RFC 9220): with a release of the `h3` crate that reads `:protocol: websocket` (0.0.8 refuses the request as malformed; its repository has it). Then: `enable_extended_connect` in src/h3.rs, the request turned into the handshake as for HTTP/2 (src/server.rs `websocket_connect`), the stream handed to src/tunnel.rs, and a QUIC connection with a quiet tunnel kept from idling out |
 | `unix//path` upstreams; `transport fastcgi` and `php_fastcgi`                                                                                                                                                                                                                       |
-| `dynamic a` / `dynamic srv` (upstreams that come and go by a name's answer); `transport http { proxy_protocol, max_conns_per_host }`; `method`, `rewrite`; active health checks (`health_uri` and the other `health_*`); `lb_retry_match`; a `trusted_proxies` of the proxy's own |
+| `dynamic a` / `dynamic srv` (upstreams that come and go by a name's answer); `transport http { proxy_protocol, max_conns_per_host }`; `method`, `rewrite`; `health_follow_redirects`, `health_upstream`; `lb_retry_match`; a `trusted_proxies` of the proxy's own |
 
 | Not meant to                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

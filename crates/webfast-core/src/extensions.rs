@@ -958,6 +958,7 @@ impl Started {
         let _ = config;
         // The upstream names resolved before the servers take the configuration (src/dns.rs).
         crate::dns::begin(config)?;
+        crate::health::begin(config);
         for module in crate::module::registry().modules() {
             module.start(config)?;
         }

@@ -439,3 +439,152 @@ async fn a_retried_request_goes_with_all_its_headers() {
     }
     running.shutdown(Duration::from_secs(1)).await;
 }
+
+// Active health checks (src/health.rs).
+
+/// An upstream whose answer to `/healthz…` the test sets, and which keeps the heads of those
+/// requests; anything else gets its port, as `upstream`.
+struct Checked {
+    addr: SocketAddr,
+    health: Arc<std::sync::Mutex<(u16, &'static str)>>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Checked {
+    fn answers(&self, status: u16, body: &'static str) {
+        *self.health.lock().unwrap() = (status, body);
+    }
+}
+
+async fn checked() -> Checked {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let health = Arc::new(std::sync::Mutex::new((200u16, "ok")));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (answer, heads) = (health.clone(), asked.clone());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (answer, heads) = (answer.clone(), heads.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Some(head) = read_head(&mut stream).await else {
+                        return;
+                    };
+                    let (status, body) = if head.split(' ').nth(1).is_some_and(|p| p.starts_with("/healthz")) {
+                        heads.lock().unwrap().push(head.clone());
+                        let (status, body) = *answer.lock().unwrap();
+                        (status, body.to_string())
+                    } else {
+                        (200, format!("port:{}", addr.port()))
+                    };
+                    let body = if head.starts_with("HEAD ") { String::new() } else { body };
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(answer.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Checked { addr, health, asked }
+}
+
+/// Asks until the answer is `wanted` (a status over 400, or a port), for three seconds.
+async fn until(port: u16, wanted: u16, why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let answer = get(port, "/", &[]).await;
+        let got = if answer.status == 200 {
+            answer.port()
+        } else {
+            answer.status
+        };
+        if got == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{why}: still {got}, not {wanted}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_fails_its_checks_is_passed_by_until_it_passes_them() {
+    let (a, b) = (checked().await, checked().await);
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {} {} {{\n\t\tlb_policy first\n\t\thealth_uri /healthz\n\t\thealth_interval 50ms\n\t\thealth_fails 2\n\t\thealth_passes 2\n\t}}\n}}\n",
+        a.addr, b.addr
+    ))
+    .await;
+    assert_eq!(
+        get(port, "/", &[]).await.port(),
+        a.addr.port(),
+        "up until a check says otherwise"
+    );
+    a.answers(503, "down");
+    until(port, b.addr.port(), "two failed checks take the first out").await;
+    // Its own requests would be answered: the checks alone keep it out, and bring it back.
+    a.answers(200, "ok");
+    until(port, a.addr.port(), "two checks passed bring it back").await;
+    b.answers(500, "down");
+    a.answers(500, "down");
+    until(port, 503, "every server out").await;
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn a_check_is_the_request_the_configuration_describes() {
+    let a = checked().await;
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {} {{\n\t\thealth_uri /healthz?deep=1\n\t\thealth_interval 50ms\n\t\thealth_method post\n\t\thealth_request_body ping\n\t\thealth_headers {{\n\t\t\tX-Probe yes\n\t\t\tHost app.internal\n\t\t}}\n\t\thealth_status 204 2xx\n\t\thealth_body ^ok$\n\t}}\n}}\n",
+        a.addr
+    ))
+    .await;
+    // One literal address, and still a server that can be down.
+    a.answers(200, "not ok");
+    until(port, 503, "a body that does not match").await;
+    a.answers(200, "ok");
+    until(port, a.addr.port(), "a body that matches").await;
+    a.answers(301, "ok");
+    until(port, 503, "a status health_status does not name").await;
+    let head = a.asked.lock().unwrap().last().unwrap().to_ascii_lowercase();
+    assert!(head.starts_with("post /healthz?deep=1 http/1.1"), "{head}");
+    for line in [
+        "x-probe: yes",
+        "host: app.internal",
+        "user-agent: webfast-healthcheck",
+        "content-length: 4",
+    ] {
+        assert!(head.lines().any(|l| l == line), "{line} in {head}");
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn health_port_asks_another_port_of_the_same_address() {
+    let (a, health) = (checked().await, checked().await);
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {} {{\n\t\thealth_port {}\n\t\thealth_uri /healthz\n\t\thealth_interval 50ms\n\t\thealth_timeout 1s\n\t}}\n}}\n",
+        a.addr,
+        health.addr.port()
+    ))
+    .await;
+    until(port, a.addr.port(), "the port of the checks answers").await;
+    health.answers(503, "down");
+    until(port, 503, "the port of the checks says down").await;
+    assert!(
+        a.asked.lock().unwrap().is_empty(),
+        "the upstream's own port is not asked"
+    );
+    let head = health.asked.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        head.lines().any(|l| l == format!("host: {}", a.addr)),
+        "the Host is the upstream as written: {head}"
+    );
+    // Without a status named, anything under 400 passes; a server that does not answer fails.
+    health.answers(302, "");
+    until(port, a.addr.port(), "a redirect passes").await;
+    running.shutdown(Duration::from_secs(1)).await;
+}

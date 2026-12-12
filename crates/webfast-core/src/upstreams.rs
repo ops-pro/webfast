@@ -14,6 +14,11 @@
 //! that long; `max_fails` of them within it mark the server down for `fail_duration`; a server
 //! with `unhealthy_request_count` requests under way is not chosen. Down servers are passed by;
 //! with every server down the request is refused (503).
+//!
+//! Active health as Caddy has it too (`health_uri`, `health_port` and the rest, `Active`): the
+//! checker (src/health.rs) asks every server on its own, and one that fails `health_fails` checks
+//! in a row is passed by until `health_passes` in a row succeed. The two kinds of health are kept
+//! apart: a server is chosen when neither calls it down.
 
 use crate::handler::Ctx;
 use arc_swap::ArcSwap;
@@ -21,7 +26,7 @@ use http::header::HeaderName;
 use http::uri::Authority;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,6 +97,12 @@ pub struct Server {
     fails: AtomicU32,
     last_fail: AtomicU64,
     down_until: AtomicU64,
+    /// The active checks call it down (src/health.rs).
+    unhealthy: AtomicBool,
+    /// The checks in a row with the same outcome as the last one.
+    checks: AtomicU32,
+    /// Whether the last check passed.
+    passed: AtomicBool,
     /// `lb_policy cookie`: the value that names this server, made once.
     cookie: std::sync::OnceLock<String>,
     /// Its Set-Cookie, over plain HTTP and over TLS, made once (a set names its cookie once).
@@ -119,6 +130,9 @@ impl Server {
             fails: AtomicU32::new(0),
             last_fail: AtomicU64::new(0),
             down_until: AtomicU64::new(0),
+            unhealthy: AtomicBool::new(false),
+            checks: AtomicU32::new(0),
+            passed: AtomicBool::new(true),
             cookie: std::sync::OnceLock::new(),
             set_cookie: std::sync::OnceLock::new(),
         }
@@ -140,7 +154,49 @@ impl Server {
     /// `now`: `now_ms()`, read once for every server of a pick (a clock read costs more than the
     /// pick itself).
     fn is_down_at(&self, now: u64) -> bool {
-        self.down_until.load(Ordering::Relaxed) > now
+        self.down_until.load(Ordering::Relaxed) > now || self.unhealthy.load(Ordering::Relaxed)
+    }
+
+    /// Whether the active checks call it down.
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::Relaxed)
+    }
+
+    /// The outcome of an active check (the checker's alone to call, one check of a server at a
+    /// time): `health_fails` failures in a row take the server out, `health_passes` successes in
+    /// a row bring it back. `Some(now unhealthy)` when that changed.
+    pub fn checked(&self, passed: bool, active: &Active) -> Option<bool> {
+        let run = if self.passed.swap(passed, Ordering::Relaxed) == passed {
+            self.checks.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+        } else {
+            self.checks.store(1, Ordering::Relaxed);
+            1
+        };
+        let unhealthy = self.unhealthy.load(Ordering::Relaxed);
+        if passed && unhealthy && run >= active.passes {
+            self.unhealthy.store(false, Ordering::Relaxed);
+            // What the requests before it found is as old as the outage.
+            self.fails.store(0, Ordering::Relaxed);
+            self.down_until.store(0, Ordering::Relaxed);
+            Some(false)
+        } else if !passed && !unhealthy && run >= active.fails {
+            self.unhealthy.store(true, Ordering::Relaxed);
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// This server at another port, for the checks of `health_port`: connections of its own.
+    pub(crate) fn at_port(&self, port: u16) -> Server {
+        let name = Name {
+            text: self.name.clone(),
+            host: self.name.host().trim_matches(['[', ']']).to_string(),
+            port,
+            weight: self.weight,
+            literal: Some(self.addr.ip()),
+        };
+        Server::new(&name, self.addr.ip())
     }
 
     /// A failure as the passive health settings count it.
@@ -228,6 +284,44 @@ impl Passive {
     }
 }
 
+/// Active health settings (`health_*`), read by the checker (src/health.rs).
+#[derive(Debug, Clone)]
+pub struct Active {
+    /// `health_uri`: the path and query asked for (`/` with `health_port` alone).
+    pub uri: http::uri::PathAndQuery,
+    /// `health_port`: the port asked at, in place of the upstream's.
+    pub port: Option<u16>,
+    /// `health_interval` (30s).
+    pub interval: Duration,
+    /// `health_timeout` (5s): for the whole check, the body read too.
+    pub timeout: Duration,
+    /// `health_passes` (1): successes in a row that bring a server back.
+    pub passes: u32,
+    /// `health_fails` (1): failures in a row that take a server out.
+    pub fails: u32,
+    /// `health_method` (GET).
+    pub method: http::Method,
+    /// `health_request_body`.
+    pub request_body: bytes::Bytes,
+    /// `health_headers`; a Host among them is the one sent.
+    pub headers: http::HeaderMap,
+    /// `health_status`: status ranges, inclusive; empty: any status under 400 passes.
+    pub status: Vec<(u16, u16)>,
+    /// `health_body`: the body must match.
+    pub body: Option<regex::bytes::Regex>,
+}
+
+impl Active {
+    /// Whether a response's status passes.
+    pub fn accepts(&self, status: u16) -> bool {
+        if self.status.is_empty() {
+            status < 400
+        } else {
+            self.status.iter().any(|&(lo, hi)| (lo..=hi).contains(&status))
+        }
+    }
+}
+
 /// The servers of a `reverse_proxy` with more than one, or a name, or health settings.
 pub struct Set {
     names: Vec<Name>,
@@ -245,6 +339,8 @@ pub struct Set {
     refresh: Option<Duration>,
     /// Requests under way are counted (the policy or `unhealthy_request_count` reads them).
     counting: bool,
+    /// The active checks may call a server down (`Upstreams::set_of`): a pick looks.
+    checked: bool,
 }
 
 impl Set {
@@ -317,6 +413,31 @@ impl Upstreams {
         if let ([name], None, Some(ip)) = (names.as_slice(), &passive, names.first().and_then(|n| n.literal)) {
             return Upstreams::Fixed(Arc::new(Server::new(name, ip)));
         }
+        Upstreams::build(names, policy, fallback, passive, nameservers, refresh, false)
+    }
+
+    /// As `new`, and a set even for one literal address: what the active health checks need, a
+    /// server that can be down.
+    pub fn set_of(
+        names: Vec<Name>,
+        policy: Policy,
+        fallback: Policy,
+        passive: Option<Passive>,
+        nameservers: Option<Vec<SocketAddr>>,
+        refresh: Option<Duration>,
+    ) -> Upstreams {
+        Upstreams::build(names, policy, fallback, passive, nameservers, refresh, true)
+    }
+
+    fn build(
+        names: Vec<Name>,
+        policy: Policy,
+        fallback: Policy,
+        passive: Option<Passive>,
+        nameservers: Option<Vec<SocketAddr>>,
+        refresh: Option<Duration>,
+        checked: bool,
+    ) -> Upstreams {
         let counting = policy.counts()
             || (policy.keyed() && fallback.counts())
             || passive.as_ref().is_some_and(|p| p.unhealthy_request_count > 0);
@@ -335,6 +456,7 @@ impl Upstreams {
             nameservers,
             refresh,
             counting,
+            checked,
         });
         // The literal addresses are there from the start; the names once resolved (src/dns.rs).
         for (index, ip) in set.names.iter().map(|n| n.literal).enumerate() {
@@ -483,8 +605,9 @@ impl Loaded<'_> {
                 }
                 // Without health settings no server is ever down: the clock is not read.
                 let mut up: u64 = if n == MAX_SERVERS { u64::MAX } else { (1u64 << n) - 1 };
-                if let Some(passive) = &set.passive {
-                    let (limit, now) = (passive.unhealthy_request_count, now_ms());
+                if set.passive.is_some() || set.checked {
+                    let limit = set.passive.as_ref().map_or(0, |p| p.unhealthy_request_count);
+                    let now = now_ms();
                     for (i, server) in servers[..n].iter().enumerate() {
                         let busy = limit > 0 && server.in_flight.load(Ordering::Relaxed) >= limit;
                         if busy || server.is_down_at(now) {
@@ -804,6 +927,57 @@ mod tests {
         let loaded = first.load();
         assert_eq!(loaded.pick(&c, 0b01).unwrap().server.addr.port(), 2);
         assert_eq!(loaded.pick(&c, 0b11).unwrap_err(), NoServer::AllTried);
+    }
+
+    #[test]
+    fn checks_in_a_row_take_a_server_out_and_bring_it_back() {
+        let active = Active {
+            uri: http::uri::PathAndQuery::from_static("/"),
+            port: None,
+            interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(5),
+            passes: 2,
+            fails: 3,
+            method: http::Method::GET,
+            request_body: bytes::Bytes::new(),
+            headers: http::HeaderMap::new(),
+            status: Vec::new(),
+            body: None,
+        };
+        assert!(active.accepts(204) && active.accepts(302) && !active.accepts(404));
+        let named = Active {
+            status: vec![(200, 200), (300, 399)],
+            ..active.clone()
+        };
+        assert!(named.accepts(200) && named.accepts(301) && !named.accepts(204));
+
+        let server = Server::new(&name("127.0.0.1:1", 1), "127.0.0.1".parse().unwrap());
+        assert_eq!(server.checked(false, &active), None);
+        assert_eq!(server.checked(false, &active), None);
+        // A pass between starts the count again.
+        assert_eq!(server.checked(true, &active), None);
+        assert_eq!(server.checked(false, &active), None);
+        assert_eq!(server.checked(false, &active), None);
+        assert!(!server.is_down());
+        assert_eq!(server.checked(false, &active), Some(true), "the third in a row");
+        assert!(server.is_down() && server.is_unhealthy());
+        assert_eq!(server.checked(false, &active), None, "down already");
+        assert_eq!(server.checked(true, &active), None);
+        assert!(server.is_down(), "one pass of two");
+        assert_eq!(server.checked(true, &active), Some(false));
+        assert!(!server.is_down());
+        // The checks and the passive marks are apart: down by either.
+        let passive = Passive {
+            fail_duration: Duration::from_secs(30),
+            max_fails: 1,
+            unhealthy_status: Vec::new(),
+            unhealthy_latency: None,
+            unhealthy_request_count: 0,
+        };
+        server.failed(&passive);
+        assert!(server.is_down() && !server.is_unhealthy());
+        let twin = server.at_port(9000);
+        assert_eq!((twin.addr.port(), twin.host.to_str().unwrap()), (9000, "127.0.0.1:1"));
     }
 
     #[test]
