@@ -33,7 +33,7 @@ use crate::placeholder::Template;
 use crate::tunnel::{Counted, End};
 use crate::upstream_link::{Failed, Incoming, Links, Outgoing, Via, chain};
 use crate::upstream_tls::UpstreamTls;
-use crate::upstreams::{Loaded, NoServer, Picked, Server, Upstreams};
+use crate::upstreams::{Loaded, NoServer, Picked, Server, Sparse, Upstreams};
 use http::header::{CONNECTION, HOST, SET_COOKIE, UPGRADE};
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
@@ -97,6 +97,9 @@ pub struct ReverseProxy {
     /// The active health checks (`health_*`, src/health.rs); `None`: no server is asked on the
     /// proxy's own.
     pub health: Option<crate::upstreams::Active>,
+    /// The lines about requests that found no server to go to: one a second at most, however
+    /// many such requests come while the upstreams are down.
+    pub unsent: Sparse,
 }
 
 /// Whether a (lowercase) field name is hop-by-hop (Caddy's list): never forwarded in either
@@ -407,10 +410,18 @@ impl ReverseProxy {
         let timed = passive.is_some_and(|p| p.unhealthy_latency.is_some());
         let mut tried: u64 = 0;
         let mut attempt: u32 = 0;
+        // What the attempt before failed with: the answer when no server is left for another.
+        let mut failed_with: Option<StatusCode> = None;
         let outcome = loop {
             let picked = match self.pick(&loaded, &ctx, &mut tried) {
                 Ok(picked) => picked,
-                Err(status) => break Err(status),
+                Err(none) => {
+                    attempt = attempt.saturating_add(1);
+                    match self.wait(none, attempt, started).await {
+                        Ok(()) => continue,
+                        Err(status) => break Err(failed_with.unwrap_or(status)),
+                    }
+                }
             };
             let (server, lease, set_cookie) = (picked.server, picked.lease, picked.set_cookie);
             let request_body = if replayable {
@@ -449,7 +460,7 @@ impl ReverseProxy {
                         if passive.faults(response.status().as_u16(), took) {
                             server.failed(passive);
                         } else {
-                            server.succeeded();
+                            server.succeeded(picked.trial);
                         }
                     }
                     break Ok((response, lease, set_cookie.then_some(server)));
@@ -461,17 +472,22 @@ impl ReverseProxy {
                         tracing::debug!(upstream = %server.name, %status, "the request body failed");
                         break Err(status);
                     }
-                    tracing::warn!(upstream = %server.name, address = %server.addr, connect, timed_out, %error, "upstream request failed");
-                    if let Some(passive) = passive {
+                    if let Some(not_logged) = server.log.due() {
+                        tracing::warn!(upstream = %server.name, address = %server.addr, connect, timed_out, %error, not_logged, "upstream request failed");
+                    }
+                    if let Some(passive) = passive
+                        && passive.counts(connect && server_name.is_none())
+                    {
                         server.failed(passive);
                     }
                     if timed_out {
                         break Err(StatusCode::GATEWAY_TIMEOUT);
                     }
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                     if !(connect && replayable && self.may_retry(attempt, started)) {
                         break Err(StatusCode::BAD_GATEWAY);
                     }
+                    failed_with = Some(StatusCode::BAD_GATEWAY);
                     tokio::time::sleep(self.try_interval).await;
                 }
             }
@@ -524,26 +540,46 @@ impl ReverseProxy {
 
     /// The server for a request's next attempt: one it has not tried (`tried`: those it has, by
     /// bit), or, with every server that is up tried, from the start again, as Caddy retries.
-    /// `Err`: what to answer when there is none.
-    fn pick<'l>(&self, loaded: &'l Loaded<'_>, ctx: &Ctx, tried: &mut u64) -> Result<Picked<'l>, StatusCode> {
+    /// `Err`: there is none to send to now (`wait`).
+    fn pick<'l>(&self, loaded: &'l Loaded<'_>, ctx: &Ctx, tried: &mut u64) -> Result<Picked<'l>, NoServer> {
         let picked = match loaded.pick(ctx, *tried) {
-            Ok(picked) => picked,
             Err(NoServer::AllTried) => {
                 *tried = 0;
-                loaded.pick(ctx, 0).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                loaded.pick(ctx, 0)?
             }
-            Err(NoServer::AllDown) => {
-                tracing::warn!("no upstream is available");
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            // The name has not resolved (yet): what a failed connection answers.
-            Err(NoServer::NoAddress) => {
-                tracing::warn!(upstreams = ?self.upstreams, "no upstream address: the name does not resolve");
-                return Err(StatusCode::BAD_GATEWAY);
-            }
+            picked => picked?,
         };
         *tried |= 1 << picked.index;
         Ok(picked)
+    }
+
+    /// No server to send a request to, at its attempt `attempt` since `started`. `Ok`: it has
+    /// waited `lb_try_interval` and may look again — while `lb_retries` and `lb_try_duration`
+    /// allow, as Caddy does it, so that a request which comes while the upstream restarts waits
+    /// for it as long as the configuration says, its body not yet read. `Err`: what to answer:
+    /// at once, when neither is set.
+    async fn wait(&self, none: NoServer, attempt: u32, started: Option<Instant>) -> Result<(), StatusCode> {
+        match none {
+            // The name has not resolved (yet): what a failed connection answers. Not waited for:
+            // a request keeps the servers it began with.
+            NoServer::NoAddress => {
+                if let Some(not_logged) = self.unsent.due() {
+                    tracing::warn!(upstreams = ?self.upstreams, not_logged, "no upstream address: the name does not resolve");
+                }
+                Err(StatusCode::BAD_GATEWAY)
+            }
+            NoServer::AllDown | NoServer::AllTried => {
+                if self.may_retry(attempt, started) {
+                    // The marks are kept in milliseconds: nothing changes sooner than one.
+                    tokio::time::sleep(self.try_interval.max(Duration::from_millis(1))).await;
+                    return Ok(());
+                }
+                if let Some(not_logged) = self.unsent.due() {
+                    tracing::warn!(upstreams = ?self.upstreams, not_logged, "no upstream is available");
+                }
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            }
+        }
     }
 
     /// Whether a request whose connection to an upstream failed may be sent again, after
@@ -563,7 +599,7 @@ impl ReverseProxy {
         headers: HeaderMap,
         server_name: Option<&str>,
     ) -> Result<Response<Incoming>, String> {
-        let Some(server) = self.servers.any() else {
+        let Some((server, trial)) = self.servers.any() else {
             return Err("no upstream is available".to_string());
         };
         let out = Outgoing {
@@ -573,13 +609,26 @@ impl ReverseProxy {
             body: crate::body::empty(),
         };
         let sent = self.send(&server, out, server_name);
-        match self.response_header_timeout {
+        let answered = match self.response_header_timeout {
             Some(limit) => match tokio::time::timeout(limit, sent).await {
                 Ok(result) => result.map_err(|failed| failed.error),
                 Err(_) => Err("no answer in time".to_string()),
             },
             None => sent.await.map_err(|failed| failed.error),
+        };
+        // These requests are not counted for or against a server, but for the one that was the
+        // trial of a marked server: its answer takes the mark off, as a client's request's does
+        // (a site answered from the cache alone may send no other).
+        if trial
+            && let Ok(response) = &answered
+            && !self
+                .servers
+                .passive()
+                .is_some_and(|passive| passive.faults(response.status().as_u16(), Duration::ZERO))
+        {
+            server.succeeded(true);
         }
+        answered
     }
 
     /// A health check's request to `server` (src/health.rs), up to the head of the answer: by
@@ -748,10 +797,18 @@ impl ReverseProxy {
         let passive = self.servers.passive();
         let timed = passive.is_some_and(|p| p.unhealthy_latency.is_some());
         let (mut tried, mut attempt) = (0u64, 0u32);
+        // What the attempt before failed with: the answer when no server is left for another.
+        let mut failed_with: Option<StatusCode> = None;
         let (mut response, server, lease, set_cookie) = loop {
             let picked = match self.pick(&loaded, &ctx, &mut tried) {
                 Ok(picked) => picked,
-                Err(status) => return ctx.fail(status, None),
+                Err(none) => {
+                    attempt = attempt.saturating_add(1);
+                    match self.wait(none, attempt, started).await {
+                        Ok(()) => continue,
+                        Err(status) => return ctx.fail(failed_with.unwrap_or(status), None),
+                    }
+                }
             };
             let (server, lease, set_cookie) = (picked.server, picked.lease, picked.set_cookie);
             let mut headers = self.upstream_headers(&ctx, self.host_of(server));
@@ -783,21 +840,27 @@ impl ReverseProxy {
                         if passive.faults(response.status().as_u16(), took) {
                             server.failed(passive);
                         } else {
-                            server.succeeded();
+                            server.succeeded(picked.trial);
                         }
                     }
                     break (response, server, lease, set_cookie);
                 }
                 Err(error) => {
-                    tracing::warn!(upstream = %server.name, address = %server.addr, %error, "upstream WebSocket handshake failed");
-                    if let Some(passive) = passive {
+                    if let Some(not_logged) = server.log.due() {
+                        tracing::warn!(upstream = %server.name, address = %server.addr, %error, not_logged, "upstream WebSocket handshake failed");
+                    }
+                    let connect = matches!(error, Unanswered::Connect(_));
+                    if let Some(passive) = passive
+                        && passive.counts(connect && server_name.is_none())
+                    {
                         server.failed(passive);
                     }
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                     match error {
                         Unanswered::Late => return ctx.fail(StatusCode::GATEWAY_TIMEOUT, None),
                         // Nothing reached that upstream: another may take the handshake.
                         Unanswered::Connect(_) if self.may_retry(attempt, started) => {
+                            failed_with = Some(StatusCode::BAD_GATEWAY);
                             tokio::time::sleep(self.try_interval).await;
                         }
                         _ => return ctx.fail(StatusCode::BAD_GATEWAY, None),

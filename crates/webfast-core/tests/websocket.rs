@@ -355,8 +355,23 @@ async fn a_handshake_is_tried_on_another_upstream_when_the_connection_fails() {
     let running = server::start(load(&proxying(&upstreams, "\t\tlb_policy first")))
         .await
         .unwrap();
-    let (line, ..) = handshake(running.bound[0].1.port(), "/ws").await;
+    let port = running.bound[0].1.port();
+    let (line, ..) = handshake(port, "/ws").await;
     assert_eq!(line, "HTTP/1.1 502 Bad Gateway");
+    // And counted as a request is: three connections in a row that cannot be made mark the dead
+    // server, and the handshakes after them go to the next (but for the one that tries it).
+    let started = Instant::now();
+    loop {
+        let (line, ..) = handshake(port, "/ws").await;
+        if line == "HTTP/1.1 101 Switching Protocols" {
+            break;
+        }
+        assert_eq!(line, "HTTP/1.1 502 Bad Gateway");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the dead server is still not passed by"
+        );
+    }
     running.shutdown(Duration::from_secs(1)).await;
 }
 

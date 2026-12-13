@@ -4,7 +4,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -31,21 +31,30 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
 struct Upstream {
     addr: SocketAddr,
     release: watch::Sender<bool>,
+    /// The `/hold` requests that have reached it.
+    holding: Arc<AtomicUsize>,
 }
 
 async fn upstream() -> Upstream {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    upstream_on(TcpListener::bind("127.0.0.1:0").await.unwrap())
+}
+
+fn upstream_on(listener: TcpListener) -> Upstream {
     let addr = listener.local_addr().unwrap();
     let (release, released) = watch::channel(false);
+    let holding = Arc::new(AtomicUsize::new(0));
+    let held = holding.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut released = released.clone();
+            let held = held.clone();
             tokio::spawn(async move {
                 loop {
                     let Some(head) = read_head(&mut stream).await else {
                         return;
                     };
                     let (status, body) = if head.starts_with("GET /hold") {
+                        held.fetch_add(1, Ordering::SeqCst);
                         let _ = released.wait_for(|go| *go).await;
                         ("200 OK", format!("port:{}", addr.port()))
                     } else if head.starts_with("GET /fail") {
@@ -64,7 +73,7 @@ async fn upstream() -> Upstream {
             });
         }
     });
-    Upstream { addr, release }
+    Upstream { addr, release, holding }
 }
 
 struct Answer {
@@ -203,6 +212,149 @@ async fn a_dead_upstream_is_retried_past_and_then_marked_down() {
     .await;
     assert_eq!(get(port, "/", &[]).await.status, 502);
     assert_eq!(get(port, "/", &[]).await.status, 503);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// What a proxy has when it writes no `fail_duration`: three connections in a row that cannot be
+/// made mark its server, the requests after them are refused at once (503, where a connection
+/// that fails answers 502), and the server is back with the answer to the one request in a
+/// quarter of a second that is sent to try it.
+#[tokio::test]
+async fn a_server_that_is_gone_is_refused_for_at_once_and_found_again_by_a_trial() {
+    let (socket, dead) = nobody_listens();
+    let (running, port) = start(&format!(":0 {{\n\treverse_proxy {dead}\n}}\n")).await;
+    assert_eq!(get(port, "/", &[]).await.status, 502, "a connection refused");
+    until(port, 503, "three connections refused in a row").await;
+    // The application is back at its address.
+    let back = upstream_on(socket.listen(16).unwrap());
+    until(port, back.addr.port(), "a request sent to try the server is answered").await;
+    for _ in 0..5 {
+        assert_eq!(get(port, "/", &[]).await.port(), back.addr.port());
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+
+    // `fail_duration 0`: none of it. Every request is a connection attempt, as in Caddy.
+    let (_socket, dead) = nobody_listens();
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {dead} {{\n\t\tfail_duration 0\n\t}}\n}}\n"
+    ))
+    .await;
+    for _ in 0..8 {
+        assert_eq!(get(port, "/", &[]).await.status, 502);
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A marked server is tried by one request at a time: the others are refused while that one
+/// waits for its answer, and are sent again once it has it.
+#[tokio::test]
+async fn a_marked_server_is_tried_by_one_request_at_a_time() {
+    let (socket, dead) = nobody_listens();
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {dead} {{\n\t\tfail_duration 1s\n\t}}\n}}\n"
+    ))
+    .await;
+    assert_eq!(get(port, "/", &[]).await.status, 502);
+    assert_eq!(get(port, "/", &[]).await.status, 503, "marked by the one failure");
+    // Up again, and passed by for what is left of `fail_duration`. The first request after it
+    // is the trial: it reaches the upstream, which holds its answer.
+    let back = upstream_on(socket.listen(16).unwrap());
+    let started = Instant::now();
+    let trial = loop {
+        let asked = tokio::spawn(get(port, "/hold", &[]));
+        while back.holding.load(Ordering::SeqCst) == 0 && !asked.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if back.holding.load(Ordering::SeqCst) > 0 {
+            break asked;
+        }
+        assert_eq!(asked.await.unwrap().status, 503, "refused until fail_duration is over");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no request was sent to try it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    for _ in 0..3 {
+        assert_eq!(get(port, "/", &[]).await.status, 503, "one at a time");
+    }
+    assert_eq!(back.holding.load(Ordering::SeqCst), 1);
+    back.release.send_replace(true);
+    let answered = trial.await.unwrap();
+    assert_eq!((answered.status, answered.port()), (200, back.addr.port()));
+    assert_eq!(
+        get(port, "/", &[]).await.port(),
+        back.addr.port(),
+        "the trial's answer took the mark off"
+    );
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// With `lb_try_duration` a request waits for a server it may be sent to as long as that says,
+/// a marked one too: an application that restarts is waited for, as it is in Caddy.
+#[tokio::test]
+async fn a_request_waits_for_a_marked_server_while_lb_try_duration_allows() {
+    let (socket, dead) = nobody_listens();
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {dead} {{\n\t\tlb_try_duration 20s\n\t\tlb_try_interval 20ms\n\t}}\n}}\n"
+    ))
+    .await;
+    // Sent while nothing listens. Their first attempts mark the server; from then on each looks
+    // every 20 ms, and one of them at a time is sent to try it.
+    let waiting: Vec<_> = (0..4).map(|_| tokio::spawn(get(port, "/", &[]))).collect();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        waiting.iter().all(|asked| !asked.is_finished()),
+        "waiting for the upstream"
+    );
+    let back = upstream_on(socket.listen(16).unwrap());
+    for asked in waiting {
+        let answer = tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("answered once the upstream is back")
+            .unwrap();
+        assert_eq!((answer.status, answer.port()), (200, back.addr.port()));
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+
+    // Without it nothing waits: marked is refused at once.
+    let (_socket, dead) = nobody_listens();
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {dead} {{\n\t\tfail_duration 30s\n\t}}\n}}\n"
+    ))
+    .await;
+    assert_eq!(get(port, "/", &[]).await.status, 502);
+    let asked = Instant::now();
+    assert_eq!(get(port, "/", &[]).await.status, 503);
+    assert!(asked.elapsed() < Duration::from_secs(5), "not waited for");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Without passive settings only a connection that cannot be made counts against a server. An
+/// answer that does not come in time does not: a client can bring that about (its own request
+/// sent slowly), and would take the server from everybody. `fail_duration` counts it, as before.
+#[tokio::test]
+async fn a_late_answer_marks_a_server_only_when_fail_duration_is_written() {
+    let slow = upstream().await;
+    let late = "\t\ttransport http {\n\t\t\tresponse_header_timeout 100ms\n\t\t}\n";
+    let (running, port) = start(&format!(":0 {{\n\treverse_proxy {} {{\n{late}\t}}\n}}\n", slow.addr)).await;
+    for _ in 0..4 {
+        assert_eq!(get(port, "/hold", &[]).await.status, 504);
+    }
+    assert_eq!(
+        get(port, "/", &[]).await.port(),
+        slow.addr.port(),
+        "nothing held against it"
+    );
+    running.shutdown(Duration::from_secs(1)).await;
+
+    let (running, port) = start(&format!(
+        ":0 {{\n\treverse_proxy {} {{\n\t\tfail_duration 30s\n{late}\t}}\n}}\n",
+        slow.addr
+    ))
+    .await;
+    assert_eq!(get(port, "/hold", &[]).await.status, 504);
+    assert_eq!(get(port, "/", &[]).await.status, 503, "marked by the one late answer");
     running.shutdown(Duration::from_secs(1)).await;
 }
 

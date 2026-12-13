@@ -220,25 +220,33 @@ highest levels is the worker's, once per stored answer, off the connections' thr
 ## Upstreams
 
 What choosing a server costs a proxied request (`src/upstreams.rs`, `cargo test --release --lib
--- --ignored cost:: --nocapture`, 2026-10-20, in Docker on the development machine; two runs
-within 2 ns of each other):
+-- --ignored cost:: --nocapture`, 2026-12-12, in WSL on the development machine; the median of
+six runs within 5 ns of each other):
 
-| `reverse_proxy`                                   | per pick |
-| ------------------------------------------------- | -------- |
-| one literal address, no health settings (`Fixed`) | 2.7 ns   |
-| one address with `fail_duration`                  | 55 ns    |
-| four servers, `round_robin`                       | 37 ns    |
-| four servers, `random`                            | 30 ns    |
-| four servers, `uri_hash`                          | 34 ns    |
-| four servers, `least_conn`                        | 47 ns    |
-| four servers, `client_ip_hash` with `fail_duration` | 86 ns  |
+| `reverse_proxy`                                     | per pick |
+| --------------------------------------------------- | -------- |
+| one literal address, no health settings (`Fixed`)   | 3.3 ns   |
+| the same with `fail_duration 0`                     | 3.4 ns   |
+| one address with `fail_duration`                    | 23 ns    |
+| four servers, `round_robin`                         | 42 ns    |
+| four servers, `random`                              | 38 ns    |
+| four servers, `random`, `fail_duration 0`           | 34 ns    |
+| four servers, `uri_hash`                            | 46 ns    |
+| four servers, `least_conn`                          | 55 ns    |
+| four servers, `client_ip_hash` with `fail_duration` | 55 ns    |
 
-The common case is a field read. A set is one snapshot load (`ArcSwap`, no reference count
-touched) and the policy over a bit mask of the servers that are up; the health settings add one
-clock read per pick (not per server) — the clock is what the first version spent 180 ns on, read
-once per server. `least_conn` adds an increment and a decrement on the chosen server's counter,
-shared between the threads. Against the 150–200 µs a proxied request takes to the upstream and
-back, none of this shows.
+The common case is two field reads: the server, and the mark that failed connections leave on
+it. What a proxy has without health settings (Configuration, A server that is down) costs
+nothing that shows, and `fail_duration 0`, which turns it off, saves nothing. A set is one
+snapshot load (`ArcSwap`, no reference count touched) and the policy over a bit mask of the
+servers that are up; making the mask reads each server's mark and health, 4–5 ns for four
+servers (the two `random` rows). The clock is read only when a mark is met — with every server
+up, which is nearly always, not at all. It costs more than the rest of the pick: the first
+version read it once per server (180 ns), the one before this once per pick, which was 40 ns of
+the 62 ns for one address with `fail_duration` and of the 93 ns for `client_ip_hash` with it
+(measured the same day). `least_conn` adds an increment and a decrement on the chosen server's
+counter, shared between the threads. Against the 150–200 µs a proxied request takes to the
+upstream and back, none of this shows.
 
 ## The way here
 

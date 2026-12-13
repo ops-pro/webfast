@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+An upstream that is down is answered for at once, and found again by one request. A
+`reverse_proxy` now marks a server after three connections in a row that cannot be made, without
+any setting, and a marked server — by this or by `fail_duration` — comes back when a single
+request sent to try it is answered (docs/configuration.md, A server that is down).
+
+Worth knowing:
+
+- This changes what a site without `fail_duration` answers while its upstream is gone: after
+  three failed connections the requests get 503 at once, where each got 502 after a connection
+  attempt of its own (`dial_timeout` at worst). A site with a page for 502 in `handle_errors`
+  wants the same for 503. `fail_duration 0` gives the old behaviour, which is Caddy's.
+- Without settings only a connection that cannot be made counts: refused, timed out, a TLS
+  handshake that fails. An answer that comes late does not — a client sending its request body
+  slowly runs into `response_header_timeout`, and would take the server from everybody — nor
+  does a handshake for a name the request chose (`tls_server_name` with a placeholder).
+- With `fail_duration` set, a server is no longer taken back for every request when the time
+  is over: one request tries it (one a second, while none is answered), and the rest pass it
+  by until one is. With a single upstream those others get 503 a little longer than
+  `fail_duration`: until the trial has its answer.
+- `lb_try_duration` and `lb_retries` now also wait for a server when none can be sent to (as
+  Caddy's do), a request with a body included: an application that restarts is waited for.
+- `upstream request failed`, `upstream WebSocket handshake failed` and `no upstream is
+  available` are logged at most once a second per server or proxy, with `not_logged` for the
+  rest; `upstream marked down` and `upstream up again` say when a server went and came back.
+- For code written against webfast-core: `Upstreams::Fixed` has a second field,
+  `Picked::trial`, `Passive::connections_only` and `Passive::UNSET`, `Server::succeeded` takes
+  the trial, `Upstreams::any` returns it too, `upstreams::Sparse`, `ReverseProxy::unsent`.
+
 Active health checks of the upstreams, as Caddy has them: `health_uri` or `health_port` in a
 `reverse_proxy` has the proxy ask every server each `health_interval`, and pass by one that
 fails `health_fails` checks in a row until `health_passes` in a row succeed

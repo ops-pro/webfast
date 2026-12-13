@@ -909,8 +909,18 @@ async fn the_name_asked_for_can_be_the_request_s() {
         // Written in another case it is the same name.
         let (status, name, back) = as_host(port, "Backend.TEST").await;
         assert_eq!((status, name.as_str(), back), (200, "backend.test", first));
-        // A name the certificate is not for: no connection.
-        assert_eq!(as_host(port, "other.test").await.0, 502);
+        // A name the certificate is not for: no connection. However often: the name is the
+        // client's choice, so its failures are not held against the server (three connections
+        // in a row that cannot be made would otherwise mark it for everybody).
+        for _ in 0..5 {
+            assert_eq!(as_host(port, "other.test").await.0, 502);
+        }
+        let (status, name, _) = as_host(port, "backend.test").await;
+        assert_eq!(
+            (status, name.as_str()),
+            (200, "backend.test"),
+            "the server is not marked"
+        );
         running.shutdown(Duration::from_secs(1)).await;
     }
 }

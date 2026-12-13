@@ -5,15 +5,26 @@
 //! what it chose for its life.
 //!
 //! `Upstreams::Fixed` is the common case — one upstream, a literal address, no health settings —
-//! and costs a request nothing: no snapshot, no policy, no counters. `Upstreams::Set` is the
-//! rest; it maintains only what its policy and health settings read (the count of requests under
-//! way only for `least_conn`, `random_choose` and `unhealthy_request_count`).
+//! and costs a request two reads: no snapshot, no policy, no counters, no clock.
+//! `Upstreams::Set` is the rest; it maintains only what its policy and health settings read (the
+//! count of requests under way only for `least_conn`, `random_choose` and
+//! `unhealthy_request_count`).
 //!
 //! Passive health as Caddy has it: `fail_duration` remembers a failure (a connection refused or
 //! timed out, a status among `unhealthy_status`, a response slower than `unhealthy_latency`) for
 //! that long; `max_fails` of them within it mark the server down for `fail_duration`; a server
 //! with `unhealthy_request_count` requests under way is not chosen. Down servers are passed by;
-//! with every server down the request is refused (503).
+//! with every server down the request is refused (503). Two things here are not Caddy's:
+//!
+//! - A marked server comes back by a trial. Once its `fail_duration` has passed, one request at
+//!   a time (one a second at most) is sent to it while the others still pass it by, and the
+//!   mark goes when one of them is answered. Caddy sends every request again the moment the
+//!   failures are forgotten, and all of them wait on a server that still does not answer; nginx
+//!   tries a failed server with one request, as here.
+//! - A proxy that writes no `fail_duration` still has a little of this (`Passive::UNSET`): a few
+//!   connections in a row that could not be made mark the server for a moment, so a server that
+//!   is gone costs its requests a 503 at once, not a connection attempt each. `fail_duration 0`
+//!   turns that off.
 //!
 //! Active health as Caddy has it too (`health_uri`, `health_port` and the rest, `Active`): the
 //! checker (src/health.rs) asks every server on its own, and one that fails `health_fails` checks
@@ -96,7 +107,12 @@ pub struct Server {
     pub tunnels: AtomicUsize,
     fails: AtomicU32,
     last_fail: AtomicU64,
+    /// 0: the requests met nothing that marks it. Else the moment (`now_ms`) until which it is
+    /// passed by; from then on one request at a time tries it (`claim`), each moving this on for
+    /// the others, and the mark goes when one of them is answered (`succeeded`).
     down_until: AtomicU64,
+    /// The lines about requests it did not answer.
+    pub log: Sparse,
     /// The active checks call it down (src/health.rs).
     unhealthy: AtomicBool,
     /// The checks in a row with the same outcome as the last one.
@@ -110,6 +126,9 @@ pub struct Server {
 }
 
 impl Server {
+    /// A marked server whose pause is over is tried by one request in this many milliseconds.
+    const TRIAL_EVERY: u64 = 1000;
+
     pub(crate) fn new(name: &Name, ip: IpAddr) -> Server {
         let addr = SocketAddr::new(ip, name.port);
         let authority = match ip {
@@ -130,6 +149,7 @@ impl Server {
             fails: AtomicU32::new(0),
             last_fail: AtomicU64::new(0),
             down_until: AtomicU64::new(0),
+            log: Sparse::default(),
             unhealthy: AtomicBool::new(false),
             checks: AtomicU32::new(0),
             passed: AtomicBool::new(true),
@@ -147,14 +167,47 @@ impl Server {
         })
     }
 
+    /// Whether the server is passed by: marked by what the requests met, until a trial of it is
+    /// answered, or called down by the active checks.
     pub fn is_down(&self) -> bool {
-        self.is_down_at(now_ms())
+        self.down_until.load(Ordering::Relaxed) != 0 || self.unhealthy.load(Ordering::Relaxed)
     }
 
-    /// `now`: `now_ms()`, read once for every server of a pick (a clock read costs more than the
-    /// pick itself).
-    fn is_down_at(&self, now: u64) -> bool {
-        self.down_until.load(Ordering::Relaxed) > now || self.unhealthy.load(Ordering::Relaxed)
+    /// What a request finds of the server's mark. One read when there is none, which is nearly
+    /// always: the clock is not asked.
+    fn gate(&self, pause: u64) -> Gate {
+        if self.down_until.load(Ordering::Relaxed) == 0 {
+            return Gate::Open;
+        }
+        self.claim(now_ms(), pause)
+    }
+
+    /// A marked server whose pause is over at `now` is tried by one request at a time: whether
+    /// this request is the one (`Gate::Trial`). The mark moves on by `TRIAL_EVERY` (by `pause`,
+    /// when that is shorter), so the others pass the server by meanwhile, and another trial
+    /// follows when this one is not heard of by then: its client left, or the answer is slow in
+    /// coming — a server that is up again is not kept out for a whole `fail_duration` by that.
+    /// A trial that fails marks it for the whole pause (`failed`).
+    fn claim(&self, now: u64, pause: u64) -> Gate {
+        let until = self.down_until.load(Ordering::Relaxed);
+        if until == 0 {
+            // A trial was answered since the mark was seen.
+            Gate::Open
+        } else if until <= now
+            && self
+                .down_until
+                .compare_exchange(
+                    until,
+                    now + pause.min(Server::TRIAL_EVERY),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            Gate::Trial
+        } else {
+            Gate::Shut
+        }
     }
 
     /// Whether the active checks call it down.
@@ -199,28 +252,105 @@ impl Server {
         Server::new(&name, self.addr.ip())
     }
 
-    /// A failure as the passive health settings count it.
+    /// A failure as the passive health settings count it: `max_fails` of them, each within
+    /// `fail_duration` of the one before and no answer between, mark the server. One of a server
+    /// already marked — its trial, or a request sent before the mark — has it passed by for
+    /// `fail_duration` anew.
     pub fn failed(&self, passive: &Passive) {
-        let now = now_ms();
-        let window = passive.fail_duration.as_millis() as u64;
+        self.failed_at(passive, now_ms());
+    }
+
+    fn failed_at(&self, passive: &Passive, now: u64) {
+        let pause = passive.pause();
         let last = self.last_fail.swap(now, Ordering::Relaxed);
-        let fails = if now.saturating_sub(last) > window {
+        let fails = if now.saturating_sub(last) > pause {
             self.fails.store(1, Ordering::Relaxed);
             1
         } else {
-            self.fails.fetch_add(1, Ordering::Relaxed) + 1
+            self.fails.fetch_add(1, Ordering::Relaxed).saturating_add(1)
         };
-        if fails >= passive.max_fails {
-            let was_down = self.down_until.swap(now + window, Ordering::Relaxed) > now;
-            if !was_down {
-                tracing::warn!(upstream = %self.name, address = %self.addr, fails, "upstream marked down for fail_duration");
-            }
+        let until = self.down_until.load(Ordering::Relaxed);
+        if until != 0 {
+            // Marked already. Not when a trial was answered just now: its answer stands.
+            let _ = self
+                .down_until
+                .compare_exchange(until, now + pause, Ordering::Relaxed, Ordering::Relaxed);
+        } else if fails >= passive.max_fails
+            && self
+                .down_until
+                .compare_exchange(0, now + pause, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                upstream = %self.name,
+                address = %self.addr,
+                fails,
+                fail_duration = ?passive.fail_duration,
+                "upstream marked down: passed by after fail_duration too, until one request sent to try it is answered"
+            );
         }
     }
 
-    /// A response the health settings do not fault: the failures before it are forgotten.
-    pub fn succeeded(&self) {
-        self.fails.store(0, Ordering::Relaxed);
+    /// An answer the health settings do not fault: the failures before it are forgotten, and
+    /// when the request was the trial of a marked server (`Picked::trial`), so is the mark. An
+    /// answer to a request sent before the mark leaves it: such a one says nothing of whether
+    /// the server takes a new connection.
+    pub fn succeeded(&self, trial: bool) {
+        // Read first: a store per answer would take this line from every thread that picks.
+        if self.fails.load(Ordering::Relaxed) != 0 {
+            self.fails.store(0, Ordering::Relaxed);
+        }
+        if trial && self.down_until.swap(0, Ordering::Relaxed) != 0 {
+            tracing::info!(upstream = %self.name, address = %self.addr, "upstream up again: a request was answered");
+        }
+    }
+}
+
+/// What a request finds of a server's mark (`Server::gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// No mark.
+    Open,
+    /// Marked, its pause over, and this request is the one that tries it.
+    Trial,
+    /// Marked: passed by.
+    Shut,
+}
+
+/// A line of the server's log said at most once a second however often its cause comes — a
+/// failed attempt per request while an upstream is down, written by the thread that met it
+/// (src/run.rs: the log is not queued). The others are counted, and the next line says how many
+/// they were.
+#[derive(Debug, Default)]
+pub struct Sparse {
+    /// When the last line was said (`now_ms`, and one more: 0 is never).
+    said: AtomicU64,
+    /// Those not said since.
+    held: AtomicU32,
+}
+
+impl Sparse {
+    const EVERY: u64 = 1000;
+
+    /// Whether to say the line now, and for how many before it that were not said.
+    pub fn due(&self) -> Option<u32> {
+        self.due_at(now_ms())
+    }
+
+    fn due_at(&self, now: u64) -> Option<u32> {
+        let now = now + 1;
+        let said = self.said.load(Ordering::Relaxed);
+        // Of the threads that find it due at once, one says it.
+        if (said != 0 && now.saturating_sub(said) < Sparse::EVERY)
+            || self
+                .said
+                .compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            self.held.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(self.held.swap(0, Ordering::Relaxed))
     }
 }
 
@@ -262,9 +392,11 @@ impl Policy {
     }
 }
 
-/// Passive health settings; `None` when `fail_duration` is not set.
+/// Passive health settings: those written, `UNSET` for a proxy that writes no `fail_duration`,
+/// and `None` for `fail_duration 0`.
 #[derive(Debug, Clone)]
 pub struct Passive {
+    /// How long a failure is remembered, a marked server passed by, and its trials apart.
     pub fail_duration: Duration,
     pub max_fails: u32,
     /// Status ranges, inclusive (`5xx` is 500–599).
@@ -272,15 +404,49 @@ pub struct Passive {
     pub unhealthy_latency: Option<Duration>,
     /// Requests under way at which a server is not chosen (0: no limit).
     pub unhealthy_request_count: usize,
+    /// Only a connection that could not be made counts as a failure (`UNSET`): nothing a client
+    /// can bring about, as it can a response that does not come in time (by sending its own
+    /// body slowly).
+    pub connections_only: bool,
 }
 
+/// `Passive::UNSET` where a reference outlives the proxy's own settings (`Upstreams::Fixed` has
+/// none).
+static UNSET: Passive = Passive::UNSET;
+
 impl Passive {
+    /// What a `reverse_proxy` that writes no `fail_duration` has (webfast's own: Caddy has
+    /// nothing then): three connections in a row that could not be made, each within a quarter
+    /// of a second of the one before, mark the server, and one request every quarter of a second
+    /// tries it until one is answered. Short on purpose — with one upstream the pause is time
+    /// the site stays down after its application is back — and enough for what it is for: a
+    /// server that is gone is asked four times a second, not once per request.
+    pub const UNSET: Passive = Passive {
+        fail_duration: Duration::from_millis(250),
+        max_fails: 3,
+        unhealthy_status: Vec::new(),
+        unhealthy_latency: None,
+        unhealthy_request_count: 0,
+        connections_only: true,
+    };
+
+    /// `fail_duration` in milliseconds, as the marks are kept.
+    fn pause(&self) -> u64 {
+        (self.fail_duration.as_millis() as u64).max(1)
+    }
+
     /// Whether a response faults the server.
     pub fn faults(&self, status: u16, took: Duration) -> bool {
         self.unhealthy_status
             .iter()
             .any(|&(lo, hi)| (lo..=hi).contains(&status))
             || self.unhealthy_latency.is_some_and(|limit| took > limit)
+    }
+
+    /// Whether a request that got no answer counts against the server: any does, or — with no
+    /// settings written — only one whose connection could not be made (`connect`).
+    pub fn counts(&self, connect: bool) -> bool {
+        connect || !self.connections_only
     }
 }
 
@@ -394,8 +560,9 @@ impl Set {
 
 /// What a `reverse_proxy` sends to.
 pub enum Upstreams {
-    /// One literal address, no health settings: nothing to choose.
-    Fixed(Arc<Server>),
+    /// One literal address and no health settings written: nothing to choose. `true`: failed
+    /// connections still mark it (`Passive::UNSET`); `false`: `fail_duration 0` turned that off.
+    Fixed(Arc<Server>, bool),
     Set(Arc<Set>),
 }
 
@@ -410,8 +577,10 @@ impl Upstreams {
         nameservers: Option<Vec<SocketAddr>>,
         refresh: Option<Duration>,
     ) -> Upstreams {
-        if let ([name], None, Some(ip)) = (names.as_slice(), &passive, names.first().and_then(|n| n.literal)) {
-            return Upstreams::Fixed(Arc::new(Server::new(name, ip)));
+        if let ([name], Some(ip)) = (names.as_slice(), names.first().and_then(|n| n.literal))
+            && passive.as_ref().is_none_or(|passive| passive.connections_only)
+        {
+            return Upstreams::Fixed(Arc::new(Server::new(name, ip)), passive.is_some());
         }
         Upstreams::build(names, policy, fallback, passive, nameservers, refresh, false)
     }
@@ -470,7 +639,7 @@ impl Upstreams {
     /// The set, for the DNS thread; `None` for a fixed upstream.
     pub fn set(&self) -> Option<&Arc<Set>> {
         match self {
-            Upstreams::Fixed(_) => None,
+            Upstreams::Fixed(..) => None,
             Upstreams::Set(set) => Some(set),
         }
     }
@@ -478,32 +647,45 @@ impl Upstreams {
     /// The servers as they are now, for a request.
     pub fn load(&self) -> Loaded<'_> {
         match self {
-            Upstreams::Fixed(server) => Loaded::Fixed(server),
+            Upstreams::Fixed(server, guarded) => Loaded::Fixed(server, *guarded),
             Upstreams::Set(set) => Loaded::Set(set, set.servers.load()),
         }
     }
 
-    /// Any server that is up, for the server's own requests (src/cache.rs); `None` with every
-    /// one down.
-    pub fn any(&self) -> Option<Arc<Server>> {
+    /// Any server that may be sent to, for the server's own requests (src/cache.rs), and whether
+    /// the request is then the trial of a marked server (`Picked::trial`: its outcome is to be
+    /// told to the server). `None` with every one down.
+    pub fn any(&self) -> Option<(Arc<Server>, bool)> {
         match self {
-            Upstreams::Fixed(server) => Some(server.clone()),
+            Upstreams::Fixed(server, guarded) => {
+                let gate = if *guarded {
+                    server.gate(UNSET.pause())
+                } else {
+                    Gate::Open
+                };
+                (gate != Gate::Shut).then(|| (server.clone(), gate == Gate::Trial))
+            }
             Upstreams::Set(set) => {
                 let servers = set.servers.load();
-                let now = now_ms();
-                let up: Vec<&Arc<Server>> = servers.iter().filter(|s| !s.is_down_at(now)).collect();
-                if up.is_empty() {
-                    return None;
+                let up: Vec<&Arc<Server>> = servers.iter().filter(|s| !s.is_down()).collect();
+                if !up.is_empty() {
+                    let index = set.counter.fetch_add(1, Ordering::Relaxed) % up.len();
+                    return Some((up[index].clone(), false));
                 }
-                let index = set.counter.fetch_add(1, Ordering::Relaxed) % up.len();
-                Some(up[index].clone())
+                // None without a mark: the first whose trial is this request's to make.
+                let pause = set.passive.as_ref()?.pause();
+                let now = now_ms();
+                servers.iter().filter(|s| !s.is_unhealthy()).find_map(|server| {
+                    let gate = server.claim(now, pause);
+                    (gate != Gate::Shut).then(|| (server.clone(), gate == Gate::Trial))
+                })
             }
         }
     }
 
     pub fn passive(&self) -> Option<&Passive> {
         match self {
-            Upstreams::Fixed(_) => None,
+            Upstreams::Fixed(_, guarded) => guarded.then_some(&UNSET),
             Upstreams::Set(set) => set.passive.as_ref(),
         }
     }
@@ -534,7 +716,8 @@ impl Upstreams {
 
 /// A request's view of the upstreams.
 pub enum Loaded<'a> {
-    Fixed(&'a Arc<Server>),
+    /// The server, and whether failed connections mark it (`Upstreams::Fixed`).
+    Fixed(&'a Arc<Server>, bool),
     /// The snapshot held, not cloned: no reference count touched on the way in or out.
     Set(&'a Set, arc_swap::Guard<Arc<Vec<Arc<Server>>>>),
 }
@@ -548,6 +731,9 @@ pub struct Picked<'a> {
     pub set_cookie: bool,
     /// Counting a request under way until its response ends.
     pub lease: Option<Lease>,
+    /// The server is marked and this request is the one that tries it: its answer takes the
+    /// mark off (`Server::succeeded`).
+    pub trial: bool,
 }
 
 /// A request under way at a server, until dropped.
@@ -580,7 +766,7 @@ impl std::fmt::Debug for Picked<'_> {
 pub enum NoServer {
     /// There is none: no name resolved yet (src/dns.rs). 502, as a connection that fails.
     NoAddress,
-    /// None is up: 503.
+    /// None is up, and none is this request's to try: 503.
     AllDown,
     /// Every one that is up was tried by this request already.
     AllTried,
@@ -592,53 +778,105 @@ impl Loaded<'_> {
     /// again; the retry settings bound that).
     pub fn pick(&self, ctx: &Ctx, tried: u64) -> Result<Picked<'_>, NoServer> {
         match self {
-            Loaded::Fixed(server) => Ok(Picked {
-                server,
-                index: 0,
-                set_cookie: false,
-                lease: None,
-            }),
+            Loaded::Fixed(server, guarded) => {
+                let trial = match if *guarded {
+                    server.gate(UNSET.pause())
+                } else {
+                    Gate::Open
+                } {
+                    Gate::Open => false,
+                    Gate::Trial => true,
+                    Gate::Shut => return Err(NoServer::AllDown),
+                };
+                Ok(Picked {
+                    server,
+                    index: 0,
+                    set_cookie: false,
+                    lease: None,
+                    trial,
+                })
+            }
             Loaded::Set(set, servers) => {
                 let n = servers.len().min(MAX_SERVERS);
                 if n == 0 {
                     return Err(NoServer::NoAddress);
                 }
-                // Without health settings no server is ever down: the clock is not read.
+                // `up`: the servers nothing is held against. `due`: those marked whose pause is
+                // over, each for one request to try. Without health settings no server is ever
+                // out of `up`, and nothing is read.
                 let mut up: u64 = if n == MAX_SERVERS { u64::MAX } else { (1u64 << n) - 1 };
+                let (mut due, mut now) = (0u64, 0u64);
                 if set.passive.is_some() || set.checked {
                     let limit = set.passive.as_ref().map_or(0, |p| p.unhealthy_request_count);
-                    let now = now_ms();
                     for (i, server) in servers[..n].iter().enumerate() {
+                        let bit = 1u64 << i;
                         let busy = limit > 0 && server.in_flight.load(Ordering::Relaxed) >= limit;
-                        if busy || server.is_down_at(now) {
-                            up &= !(1 << i);
+                        if busy || server.unhealthy.load(Ordering::Relaxed) {
+                            up &= !bit;
+                            continue;
+                        }
+                        let until = server.down_until.load(Ordering::Relaxed);
+                        if until != 0 {
+                            up &= !bit;
+                            // The clock is read at the first mark met, once for the pick: with
+                            // every server up — nearly always — not at all (it costs more than
+                            // the rest of the pick).
+                            if now == 0 {
+                                now = now_ms().max(1);
+                            }
+                            if until <= now {
+                                due |= bit;
+                            }
                         }
                     }
                 }
-                if up == 0 {
+                if up | due == 0 {
                     return Err(NoServer::AllDown);
                 }
-                let pool = if up & !tried == 0 {
-                    if tried == 0 {
-                        up
+                let mut pool = (up | due) & !tried;
+                if pool == 0 {
+                    return Err(NoServer::AllTried);
+                }
+                let pause = set.passive.as_ref().map_or(1, Passive::pause);
+                loop {
+                    // A marked server is chosen as any other, so that it is tried by a request
+                    // the policy would send it (a key of its own, its turn, the first).
+                    let (index, set_cookie) = choose(set, servers, pool, ctx);
+                    let bit = 1u64 << index;
+                    let server = &servers[index];
+                    let trial = if due & bit == 0 {
+                        false
                     } else {
-                        return Err(NoServer::AllTried);
-                    }
-                } else {
-                    up & !tried
-                };
-                let (index, set_cookie) = choose(set, servers, pool, ctx);
-                let server = &servers[index];
-                let lease = set.counting.then(|| {
-                    server.in_flight.fetch_add(1, Ordering::Relaxed);
-                    Lease(server.clone())
-                });
-                Ok(Picked {
-                    server,
-                    index,
-                    set_cookie,
-                    lease,
-                })
+                        match server.claim(now, pause) {
+                            Gate::Open => false,
+                            Gate::Trial => true,
+                            Gate::Shut => {
+                                // Another request is trying it: this one is chosen for again
+                                // without it.
+                                pool &= !bit;
+                                if pool == 0 {
+                                    return Err(if tried == 0 {
+                                        NoServer::AllDown
+                                    } else {
+                                        NoServer::AllTried
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    };
+                    let lease = set.counting.then(|| {
+                        server.in_flight.fetch_add(1, Ordering::Relaxed);
+                        Lease(server.clone())
+                    });
+                    return Ok(Picked {
+                        server,
+                        index,
+                        set_cookie,
+                        lease,
+                        trial,
+                    });
+                }
             }
         }
     }
@@ -894,12 +1132,50 @@ mod tests {
             .collect()
     }
 
+    /// Passive settings as a configuration writes them.
+    fn written(fail_duration: Duration, max_fails: u32) -> Passive {
+        Passive {
+            fail_duration,
+            max_fails,
+            unhealthy_status: vec![(500, 599)],
+            unhealthy_latency: Some(Duration::from_secs(1)),
+            unhealthy_request_count: 0,
+            connections_only: false,
+        }
+    }
+
+    /// A marked server's pause is over: the next request to look may try it. (The clock starts
+    /// with its first reading, so it is read until it says a moment later than the one stored.)
+    fn pause_over(server: &Server) {
+        assert!(server.is_down(), "marked");
+        while now_ms() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        server.down_until.store(1, Ordering::Relaxed);
+    }
+
     #[test]
     fn one_literal_upstream_is_fixed() {
+        // As a configuration without passive settings has it, and with `fail_duration 0`.
+        assert!(matches!(
+            set(&["127.0.0.1:8080"], Policy::Random, Some(Passive::UNSET)),
+            Upstreams::Fixed(_, true)
+        ));
         assert!(matches!(
             set(&["127.0.0.1:8080"], Policy::Random, None),
-            Upstreams::Fixed(_)
+            Upstreams::Fixed(_, false)
         ));
+        assert!(
+            matches!(
+                set(
+                    &["127.0.0.1:8080"],
+                    Policy::Random,
+                    Some(written(Duration::from_secs(30), 1))
+                ),
+                Upstreams::Set(_)
+            ),
+            "settings of its own"
+        );
         assert!(
             matches!(set(&["app:8080"], Policy::Random, None), Upstreams::Set(_)),
             "a name"
@@ -909,11 +1185,89 @@ mod tests {
             Upstreams::Set(_)
         ));
         let fixed = set(&["127.0.0.1:8080"], Policy::Random, None);
+        assert!(fixed.passive().is_none());
         let c = ctx("10.0.0.2:4000", "/", None);
         let loaded = fixed.load();
         let picked = loaded.pick(&c, 0).unwrap();
         assert_eq!(picked.server.authority.as_str(), "127.0.0.1:8080");
-        assert!(picked.lease.is_none() && !picked.set_cookie);
+        assert!(picked.lease.is_none() && !picked.set_cookie && !picked.trial);
+    }
+
+    /// What a proxy has when it writes no `fail_duration`: connections that could not be made,
+    /// three in a row, mark the server; an answer, or `fail_duration` without a failure, starts
+    /// the count again.
+    #[test]
+    fn without_settings_failed_connections_in_a_row_mark_a_server() {
+        let unset = Passive::UNSET;
+        assert!(unset.counts(true), "a connection that could not be made");
+        assert!(
+            !unset.counts(false),
+            "not a response that did not come: a client can bring that about"
+        );
+        assert!(
+            !unset.faults(503, Duration::from_secs(600)),
+            "no answer counts against the server"
+        );
+        let (pause, c) = (unset.pause(), ctx("10.0.0.2:4000", "/", None));
+        let fixed = set(&["127.0.0.1:1"], Policy::Random, Some(unset.clone()));
+        assert!(fixed.passive().is_some_and(|passive| passive.connections_only));
+        let loaded = fixed.load();
+        let server = loaded.pick(&c, 0).unwrap().server.clone();
+        // The failures at moments of the test's own, an hour from now: a mark made of them is
+        // not over while the test runs.
+        let at = now_ms() + 3_600_000;
+        // Two, an answer, two more: never three in a row.
+        server.failed_at(&unset, at);
+        server.failed_at(&unset, at + 1);
+        server.succeeded(false);
+        server.failed_at(&unset, at + 2);
+        server.failed_at(&unset, at + 3);
+        assert!(!server.is_down());
+        // The third later than `fail_duration` after the second: the first of a new count.
+        server.failed_at(&unset, at + 4 + pause);
+        server.failed_at(&unset, at + 5 + pause);
+        assert!(!server.is_down());
+        server.failed_at(&unset, at + 6 + pause);
+        assert!(server.is_down(), "three in a row");
+        // Marked: refused at once, and so is the cache's own request.
+        assert_eq!(loaded.pick(&c, 0).unwrap_err(), NoServer::AllDown);
+        assert!(fixed.any().is_none());
+        // Its pause over, one request is the trial: until it is heard of the rest are refused,
+        // and a trial never heard of (its client left) is followed by another a pause later.
+        pause_over(&server);
+        let trial = loaded.pick(&c, 0).unwrap();
+        assert!(trial.trial);
+        let until = server.down_until.load(Ordering::Relaxed);
+        assert_eq!(server.claim(until - 1, pause), Gate::Shut, "one at a time");
+        assert_eq!(server.claim(until, pause), Gate::Trial, "the next, a pause later");
+        // The trial fails: marked from that moment for a pause anew, whatever the count was.
+        server.failed_at(&unset, until + 10);
+        assert_eq!(server.down_until.load(Ordering::Relaxed), until + 10 + pause);
+        // An answer to a request sent before the mark leaves it; the trial's takes it off.
+        server.succeeded(false);
+        assert!(server.is_down());
+        pause_over(&server);
+        let (twin, trial) = fixed.any().expect("the cache's own request may be the trial");
+        assert!(trial);
+        twin.succeeded(trial);
+        assert!(!server.is_down());
+        let picked = loaded.pick(&c, 0).unwrap();
+        assert!(!picked.trial, "up: every request goes, none of them a trial");
+        // `fail_duration 0`: nothing marks it, whatever fails.
+        let bare = set(&["127.0.0.1:1"], Policy::Random, None);
+        assert!(bare.passive().is_none());
+    }
+
+    #[test]
+    fn a_log_line_is_said_once_a_second_and_the_rest_counted() {
+        let log = Sparse::default();
+        assert_eq!(log.due_at(0), Some(0), "the first at once");
+        assert_eq!(log.due_at(1), None);
+        assert_eq!(log.due_at(999), None);
+        assert_eq!(log.due_at(1000), Some(2), "a second later, with those not said");
+        assert_eq!(log.due_at(1500), None);
+        assert_eq!(log.due_at(60_000), Some(1));
+        assert_eq!(log.due_at(120_000), Some(0), "nothing held back since");
     }
 
     #[test]
@@ -967,15 +1321,17 @@ mod tests {
         assert_eq!(server.checked(true, &active), Some(false));
         assert!(!server.is_down());
         // The checks and the passive marks are apart: down by either.
-        let passive = Passive {
-            fail_duration: Duration::from_secs(30),
-            max_fails: 1,
-            unhealthy_status: Vec::new(),
-            unhealthy_latency: None,
-            unhealthy_request_count: 0,
-        };
+        let passive = written(Duration::from_secs(30), 1);
         server.failed(&passive);
         assert!(server.is_down() && !server.is_unhealthy());
+        // A server the checks bring back comes back whole: what the requests met before is as
+        // old as the outage.
+        assert_eq!(server.checked(false, &active), None);
+        assert_eq!(server.checked(false, &active), None);
+        assert_eq!(server.checked(false, &active), Some(true));
+        assert_eq!(server.checked(true, &active), None);
+        assert_eq!(server.checked(true, &active), Some(false));
+        assert!(!server.is_down(), "the mark went with the checks' verdict");
         let twin = server.at_port(9000);
         assert_eq!((twin.addr.port(), twin.host.to_str().unwrap()), (9000, "127.0.0.1:1"));
     }
@@ -1034,17 +1390,15 @@ mod tests {
     }
 
     #[test]
-    fn passive_health_marks_a_server_down_and_lets_it_back() {
-        let passive = Passive {
-            fail_duration: Duration::from_millis(200),
-            max_fails: 2,
-            unhealthy_status: vec![(500, 599)],
-            unhealthy_latency: Some(Duration::from_secs(1)),
-            unhealthy_request_count: 0,
-        };
+    fn passive_health_marks_a_server_down_and_a_trial_lets_it_back() {
+        let passive = written(Duration::from_secs(30), 2);
         assert!(passive.faults(502, Duration::ZERO));
         assert!(passive.faults(200, Duration::from_secs(2)));
         assert!(!passive.faults(404, Duration::ZERO));
+        assert!(
+            passive.counts(true) && passive.counts(false),
+            "settings written: every failure counts"
+        );
         let c = ctx("10.0.0.2:4000", "/", None);
         let two = set(&["127.0.0.1:1", "127.0.0.1:2"], Policy::First, Some(passive.clone()));
         let loaded = two.load();
@@ -1054,13 +1408,35 @@ mod tests {
         assert!(!server.is_down(), "one failure of two");
         server.failed(&passive);
         assert!(server.is_down());
+        let other = loaded.pick(&c, 0).unwrap();
         assert_eq!(
-            loaded.pick(&c, 0).unwrap().server.addr.port(),
-            2,
+            (other.server.addr.port(), other.trial),
+            (2, false),
             "the down one passed by"
         );
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(!server.is_down(), "back after fail_duration");
+        // After `fail_duration` it is still marked: one request tries it — the one the policy
+        // sends there — and the rest go on passing it by.
+        pause_over(&server);
+        assert!(server.is_down(), "not back by time alone");
+        let trial = loaded.pick(&c, 0).unwrap();
+        assert_eq!((trial.server.addr.port(), trial.trial), (1, true));
+        for _ in 0..3 {
+            let rest = loaded.pick(&c, 0).unwrap();
+            assert_eq!((rest.server.addr.port(), rest.trial), (2, false), "one at a time");
+        }
+        // The trial fails: passed by for `fail_duration` again.
+        server.failed(&passive);
+        assert_eq!(loaded.pick(&c, 0).unwrap().server.addr.port(), 2);
+        // The next one is answered: up, for every request.
+        pause_over(&server);
+        let trial = loaded.pick(&c, 0).unwrap();
+        assert!(trial.trial);
+        server.succeeded(trial.trial);
+        assert!(!server.is_down());
+        let back = loaded.pick(&c, 0).unwrap();
+        assert_eq!((back.server.addr.port(), back.trial), (1, false));
+
+        // The only server marked: no request goes, until one may try it.
         let one = set(&["127.0.0.1:1"], Policy::First, Some(passive.clone()));
         let loaded = one.load();
         let only = loaded.pick(&c, 0).unwrap().server.clone();
@@ -1068,6 +1444,42 @@ mod tests {
         only.failed(&passive);
         assert_eq!(loaded.pick(&c, 0).unwrap_err(), NoServer::AllDown);
         assert!(one.any().is_none());
+        pause_over(&only);
+        assert!(loaded.pick(&c, 0).unwrap().trial);
+        assert_eq!(
+            loaded.pick(&c, 0).unwrap_err(),
+            NoServer::AllDown,
+            "the others are still refused"
+        );
+        assert!(one.any().is_none());
+        // A request that tried the others finds the marked one in another's hands.
+        let both = set(&["127.0.0.1:1", "127.0.0.1:2"], Policy::First, Some(passive.clone()));
+        let loaded = both.load();
+        let first = loaded.pick(&c, 0).unwrap().server.clone();
+        first.failed(&passive);
+        first.failed(&passive);
+        pause_over(&first);
+        assert!(loaded.pick(&c, 0).unwrap().trial);
+        assert_eq!(loaded.pick(&c, 0b10).unwrap_err(), NoServer::AllTried);
+
+        // While a trial has no answer the next goes a second later, not `fail_duration` later:
+        // a server that is up again is not kept out by a trial whose client left. A trial that
+        // fails marks the server for `fail_duration` anew.
+        let pause = passive.pause();
+        let lone = Server::new(&name("127.0.0.1:1", 1), "127.0.0.1".parse().unwrap());
+        lone.failed_at(&passive, 1_000);
+        lone.failed_at(&passive, 1_001);
+        assert_eq!(lone.claim(1_000 + pause, pause), Gate::Shut, "its pause is not over");
+        assert_eq!(lone.claim(1_001 + pause, pause), Gate::Trial);
+        assert_eq!(lone.claim(2_000 + pause, pause), Gate::Shut, "one at a time");
+        assert_eq!(lone.claim(2_001 + pause, pause), Gate::Trial, "the next a second later");
+        lone.failed_at(&passive, 2_500 + pause);
+        assert_eq!(
+            lone.claim(2_499 + 2 * pause, pause),
+            Gate::Shut,
+            "it failed: the whole pause"
+        );
+        assert_eq!(lone.claim(2_500 + 2 * pause, pause), Gate::Trial);
     }
 
     #[test]
@@ -1232,9 +1644,16 @@ mod cost {
             unhealthy_status: vec![(500, 599)],
             unhealthy_latency: None,
             unhealthy_request_count: 0,
+            connections_only: false,
         };
+        // As a configuration gives them: without passive settings a proxy has `Passive::UNSET`.
+        let unset = || Some(Passive::UNSET);
         time(
             "fixed",
+            &Upstreams::new(names(1), Policy::Random, Policy::Random, unset(), None, None),
+        );
+        time(
+            "fixed, fail_duration 0",
             &Upstreams::new(names(1), Policy::Random, Policy::Random, None, None, None),
         );
         time(
@@ -1250,19 +1669,23 @@ mod cost {
         );
         time(
             "4 round_robin",
-            &Upstreams::new(names(4), Policy::RoundRobin, Policy::Random, None, None, None),
+            &Upstreams::new(names(4), Policy::RoundRobin, Policy::Random, unset(), None, None),
         );
         time(
             "4 random",
+            &Upstreams::new(names(4), Policy::Random, Policy::Random, unset(), None, None),
+        );
+        time(
+            "4 random, fail_duration 0",
             &Upstreams::new(names(4), Policy::Random, Policy::Random, None, None, None),
         );
         time(
             "4 least_conn",
-            &Upstreams::new(names(4), Policy::LeastConn, Policy::Random, None, None, None),
+            &Upstreams::new(names(4), Policy::LeastConn, Policy::Random, unset(), None, None),
         );
         time(
             "4 uri_hash",
-            &Upstreams::new(names(4), Policy::UriHash, Policy::Random, None, None, None),
+            &Upstreams::new(names(4), Policy::UriHash, Policy::Random, unset(), None, None),
         );
         time(
             "4 client_ip_hash, health",

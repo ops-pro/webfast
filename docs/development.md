@@ -134,7 +134,11 @@ every time; `ttl` and `default_cache_control`; a stale answer while its revalida
 304, and in place of a 503; an upstream that sends gzip is asked for br and zstd and its br kept.
 `tests/balance.rs` balances over two upstreams written by hand: the policies, a dead upstream
 retried past and marked down, `least_conn`, the sticky cookie, a name resolved through
-`resolvers` before the start. `tests/acme.rs` (with the feature) obtains a certificate from Pebble,
+`resolvers` before the start; and a server that is gone, with no health setting written: its
+requests refused at once (503) after three failed connections, one request at a time trying it
+while the others are refused, a request waiting for it while `lb_try_duration` allows, an answer
+that comes late marking it only with `fail_duration` written (the listening socket is bound
+without `listen` to stand for a server that is gone, and listens to bring it back). `tests/acme.rs` (with the feature) obtains a certificate from Pebble,
 Let's Encrypt's test CA, and serves it, then starts again from the files on disk; it runs only
 with `WEBFAST_PEBBLE_ROOT` set (CI does; locally: `docker run -d --name pebble -e
 PEBBLE_VA_ALWAYS_VALID=1 ghcr.io/letsencrypt/pebble`, `docker cp pebble:/test/certs/pebble.minica.pem .`,

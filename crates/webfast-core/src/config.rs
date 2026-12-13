@@ -2546,7 +2546,7 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
                 &sub.at,
                 "reverse_proxy: lb_retry_match is not supported (requests without a body are retried)"
             )),
-            "fail_duration" => fail_duration = Some(duration(sub)?).filter(|d| !d.is_zero()),
+            "fail_duration" => fail_duration = Some(duration(sub)?),
             "max_fails" => {
                 max_fails = number(sub)?;
                 if max_fails == 0 {
@@ -2832,13 +2832,20 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
         .enumerate()
         .map(|(i, a)| Name::new(a.clone(), weights.as_ref().map_or(1, |w| w[i])))
         .collect();
-    let passive = fail_duration.map(|fail_duration| Passive {
-        fail_duration,
-        max_fails,
-        unhealthy_status,
-        unhealthy_latency,
-        unhealthy_request_count,
-    });
+    // Not written: the little a proxy has without being told (`Passive::UNSET`), the other
+    // passive options then without effect, as they were. `fail_duration 0`: none of it.
+    let passive = match fail_duration {
+        None => Some(Passive::UNSET),
+        Some(fail_duration) if fail_duration.is_zero() => None,
+        Some(fail_duration) => Some(Passive {
+            fail_duration,
+            max_fails,
+            unhealthy_status,
+            unhealthy_latency,
+            unhealthy_request_count,
+            connections_only: false,
+        }),
+    };
     let health = match (health_uri, health_port) {
         (None, None) => {
             if let Some(written) = health_written {
@@ -2950,6 +2957,7 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
         links,
         client,
         health,
+        unsent: crate::upstreams::Sparse::default(),
     })
 }
 

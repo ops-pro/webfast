@@ -519,11 +519,11 @@ reverse_proxy app-1:8080 app-2:8080 app-3:8080 {
 | `lb_policy query <key>` / `header <name>`              | by that query parameter / header; a request that has none is chosen for by the `fallback`                                                                                                                                                                                                                     |
 | `lb_policy cookie [<name> [<secret>]]`                 | sticky: the response that chose a server sets a cookie (`lb` unless named; `Path=/; HttpOnly`, `Secure` over TLS) naming it, an HMAC of its address with `secret` (one per process unless given); a request without the cookie is chosen for by the `fallback`                                                |
 | `lb_policy query\|header\|cookie … { fallback <policy> }` | what chooses for a request without the key (`random` unless set): any policy that needs none, as `least_conn` to spread new clients — and their WebSocket tunnels — evenly, or `first`. Caddy also takes a keyed policy here, nested; webfast does not |
-| `lb_retries <n>`, `lb_try_duration`, `lb_try_interval` | a request the upstream was not reached by (the connection refused or timed out) that has no body to send again is tried at another, `lb_try_interval` (250ms) apart, while `lb_retries` and `lb_try_duration` allow (one that is 0 does not bound; both 0: no retry); every server tried, from the start again |
-| `fail_duration <d>`                                    | passive health on: a failure is remembered for this long (0, the default: off)                                                                                                                                                                                                                                |
-| `max_fails <n>`                                        | failures within `fail_duration` that mark a server down for `fail_duration` (1)                                                                                                                                                                                                                               |
-| `unhealthy_status <codes…>`                            | responses that count as failures, codes (`502`) or classes (`5xx`), besides a connection that failed                                                                                                                                                                                                          |
-| `unhealthy_latency <d>`                                | a response whose headers took longer counts as a failure                                                                                                                                                                                                                                                      |
+| `lb_retries <n>`, `lb_try_duration`, `lb_try_interval` | a request the upstream was not reached by (the connection refused or timed out) that has no body to send again is tried at another, `lb_try_interval` (250ms) apart, while `lb_retries` and `lb_try_duration` allow (one that is 0 does not bound; both 0: no retry); every server tried, from the start again. A request that finds no server to go to, all of them marked down, waits and looks again the same way, whether it has a body or not |
+| `fail_duration <d>` | passive health by the settings below: a failure is remembered for this long, and a server marked down is passed by for this long, then tried by one request at a time (A server that is down). Unset: only connections that cannot be made count, and mark a server for 250 ms at a time. `0`: no passive health at all, as Caddy without the setting |
+| `max_fails <n>` | failures, each within `fail_duration` of the one before, that mark a server down (1; with `fail_duration` set) |
+| `unhealthy_status <codes…>` | responses that count as failures, codes (`502`) or classes (`5xx`), besides a request that got no answer (with `fail_duration` set) |
+| `unhealthy_latency <d>` | a response whose headers took longer counts as a failure (with `fail_duration` set) |
 | `unhealthy_request_count <n>`                          | a server with this many requests under way — a WebSocket tunnel is one until it closes — is not chosen (0: no limit; with `fail_duration` set)                                                                                                                                                                |
 | `health_uri <path>`, `health_port <port>` | active health checks on, with either: every server is asked `GET <path>` (`/` with `health_port` alone), at its own port or at `health_port` of the same address, and is passed by while the checks call it down |
 | `health_interval <d>`, `health_timeout <d>` | a check every `health_interval` (30s), the first at start and after a reload; one that has no answer, body read, within `health_timeout` (5s) has failed |
@@ -546,7 +546,51 @@ reverse_proxy app-1:8080 app-2:8080 app-3:8080 {
 The hashes are rendezvous hashes: a key stays on its server while that server is up, and only the
 keys of a server that went down change hands. A down server is passed by; with every server down
 the request is refused with 503 (`handle_errors` applies). A `reverse_proxy` with one literal
-address and no health settings pays nothing for any of this (docs/performance.md, Upstreams).
+address and no health settings pays two reads of memory that nothing writes to for any of this
+(docs/performance.md, Upstreams).
+
+#### A server that is down
+
+A server the requests cannot reach is marked down and passed by: the others take its requests,
+and with none left a request is answered 503 at once, with no connection tried and nothing
+waited for.
+
+- **Without any setting** a proxy has the part of this that is safe for every site. Three
+  connections in a row that cannot be made — refused, timed out, a TLS handshake that fails —
+  none more than 250 ms after the one before and no answer between them, mark the server. An
+  upstream that is gone then costs a busy site four connection attempts a second, not one per
+  request, and its clients an answer at once where each would wait out `dial_timeout`. Nothing
+  else counts: not an answer that comes late or not at all, nor its status. A client can bring
+  those about — a request body sent slowly runs into `response_header_timeout` — and would take
+  the server from everybody; for the same reason a handshake for a name the request chose
+  (`tls_server_name` with a placeholder) does not count. This is webfast's own: Caddy has no
+  passive health until `fail_duration` is written. `fail_duration 0` turns it off.
+- **With `fail_duration`** every failure counts, as in Caddy: a connection that cannot be made,
+  a request that got no answer (within `response_header_timeout`, or at all), a status of
+  `unhealthy_status`, an answer slower than `unhealthy_latency`. `max_fails` of them, each
+  within `fail_duration` of the one before, mark the server. With one upstream and `max_fails
+  1` that is one slow upload for a 503 to everybody: give `max_fails` room, or count statuses
+  only where there is another server to go to.
+- **A marked server comes back by a trial**, with or without settings. Once `fail_duration`
+  (250 ms without it) has passed since its last failure, one request — one the policy would send
+  there — goes to it while the others still pass it by. When it fails, the server is passed by
+  for `fail_duration` again; when it is answered, the mark is gone and every request goes
+  there. While a trial has no answer yet — its client left, or the application is slow with
+  that one — another follows a second later (`fail_duration` later when that is shorter: 250 ms
+  without it), so a server that is up again is not kept out by one request. Caddy takes a
+  server back for every request at once, the moment its failures are forgotten; nginx tries it
+  with one request, as here.
+- **`lb_try_duration` and `lb_retries` wait for it.** A request that finds no server to go to
+  looks again every `lb_try_interval` while they allow, as in Caddy — one with a body too, which
+  is not read meanwhile — so an application that restarts is waited for as long as the
+  configuration says, and the requests that waited go to it when the trial has its answer. With
+  neither set nothing waits: 503 at once.
+- **The log** says `upstream marked down` (warn) and `upstream up again` (info) once each, and
+  the lines in between — `upstream request failed`, `no upstream is available` — at most once
+  a second per server and per proxy, each with `not_logged`, the count of those it stands for.
+  The access log has every request, the refused ones with their 503.
+- The active checks (below) are apart from all this: a server is chosen when neither they nor
+  the marks call it down, and a check that brings a server back takes its mark off.
 
 #### Active health checks
 
@@ -1092,6 +1136,12 @@ Those an answer shows are checked by `compat/`:
   trying its addresses in turn). With every server down the request gets 503, as in Caddy; a name
   that does not resolve yet gets 502 for its requests until it does, as in Caddy (the start goes
   on; the name is tried again with a back-off up to a minute).
+- A `reverse_proxy` without `fail_duration` still marks a server no connection can be made to
+  (three in a row, for 250 ms at a time), so the requests for an upstream that is gone are
+  answered 503 at once, where Caddy tries a connection for each and answers 502. `fail_duration
+  0` is Caddy's behaviour. And a marked server, with or without settings, comes back by one
+  request sent to try it, where Caddy sends it every request again the moment `fail_duration`
+  ends (Upstreams, A server that is down).
 - Proxied responses get no `Via`; the upstream gets the client's `Accept-Encoding` as it is (Caddy's
   transport asks for gzip when the client sent none).
 - A failed request keeps the site's deferred headers, on the bare status and on the page

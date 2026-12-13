@@ -368,6 +368,10 @@ why there are none) — and then one summary:
 }
 ```
 
+A line that a failing upstream would repeat for every request (`upstream request failed`, `no
+upstream is available`) is written at most once a second, with `not_logged`: how many it stands
+for.
+
 Later, per change: `site files changed` (added, changed, removed, ms) and `ready answers worked out
 again`. `webfast validate` prints the same for the files: `valid configuration: 1 port(s), 1
 site(s), 1000 files (30 MiB; 19 MiB in memory, 250 in LZ4), loaded in 92 ms`.
@@ -401,7 +405,7 @@ What keeps one client from holding the server:
 | A Host that names no host (`..`, `a/b`, `user@x`)     | 400 before the routes, the connection closed (HTTP/1.1); also two Hosts, or a Host and an `:authority` (or absolute target) for different hosts — the authority is the one used |
 | A connection opened for one site, asking another      | TLS: a Host served with another certificate than the connection's gets 421 (`strict_sni_host`)                                                                    |
 | Hung upstream (headers never come)                    | `reverse_proxy` `response_header_timeout`, 60 s by default (Caddy: none; `0` restores that): 504                                                                  |
-| Upstream down (connection refused, 5xx)               | `fail_duration` / `max_fails` mark the server down and the others take its requests; `lb_retries` tries a request without a body at another; every server down: 503 (docs/configuration.md, Upstreams) |
+| Upstream down (connection refused or timed out, 5xx)  | without any setting, three connections in a row that cannot be made mark the server down: the others take its requests, with none left the answer is 503 at once, and one request at a time tries it until one is answered; `fail_duration` / `max_fails` count statuses and late answers too; `lb_retries` tries a request without a body at another, `lb_try_duration` waits for a server that restarts (docs/configuration.md, A server that is down) |
 | Range header asking for thousands of parts            | more than 64 ranges, or overlapping ones, are ignored and the whole file is sent (200), as Go does for ranges adding up to more than the file                     |
 | Redirect targets built from the path                  | `redir` and the canonical trailing-slash redirect turn a leading `//host` or `/\host` into `/host`, so no path can send a browser off the site                    |
 | Headers an upstream trusts for the client's identity  | `X-Real-IP`, `CF-Connecting-IP`, `CF-IPCountry`, `Forwarded`, … are dropped unless the peer is a trusted proxy                                                    |

@@ -37,7 +37,8 @@ redirects to HTTPS, the site is served from memory with the precompressed files 
   requests at the upstreams are counted and bounded. Headers that name the client are accepted
   only from the proxies you trust, so the application cannot be fed a made-up address.
 - **Safe without configuration.** Connection limits per address, header, idle and stall
-  timeouts, a timeout for a hung upstream, request bodies bounded before the upstream is called,
+  timeouts, a timeout for a hung upstream, an upstream that is gone answered for at once (503)
+  and tried by one request at a time, request bodies bounded before the upstream is called,
   no certificate for a handshake without SNI or for a name no site serves (scanners see nothing),
   421 for a Host that another certificate serves; a setting that is not understood stops the
   server at start with the file and line, instead of being ignored. JWT and OpenAPI request
