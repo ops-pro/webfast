@@ -20,6 +20,7 @@ pub mod checkfile;
 pub mod client_auth;
 pub mod config;
 pub mod date;
+pub mod deltas;
 pub mod dns;
 pub mod encode;
 pub mod eventlog;

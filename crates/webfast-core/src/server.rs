@@ -10,7 +10,7 @@ use crate::accesslog::{Logged, RequestInfo};
 use crate::body::{Body, boxed};
 use crate::config::{Config, Limits, Protocols, ReloadMode, ServerConfig, Site};
 use crate::extensions::{At, Client, ErrorPage, Hooks, RequestCheck};
-use crate::guard::{Activity, Admission, Place, Tracked};
+use crate::guard::{Activity, Admission, Asked, Outgoing, Place, StreamTasks, Tracked};
 use crate::handler::{ConnInfo, Ctx, Failed, Handler, Next, Route, SentRequest, hostport_of, strip_port};
 use crate::tls::{self, CertResolver};
 use anyhow::{Context, Result};
@@ -18,7 +18,7 @@ use arc_swap::ArcSwap;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use ipnet::IpNet;
 use std::convert::Infallible;
@@ -797,6 +797,10 @@ pub struct Running {
     /// The site roots in memory, which a reload takes over (src/files.rs `Loader::reusing`).
     stores: Vec<Arc<crate::files::FileStore>>,
     watcher: Option<crate::watch::Watcher>,
+    /// The `reverse_proxy`s of the configuration in place: what a reload replaces, for what the
+    /// cache keeps of them (src/cache.rs `reloaded`).
+    #[cfg(feature = "proxy-cache")]
+    proxies: Vec<Arc<crate::proxy::ReverseProxy>>,
 }
 
 struct Port {
@@ -906,6 +910,8 @@ impl Running {
         // The new configuration's upstream names, resolved before it is taken (src/dns.rs).
         crate::dns::begin(&config)?;
         crate::health::begin(&config);
+        #[cfg(feature = "proxy-cache")]
+        let proxies = config.proxies();
         #[cfg(feature = "acme")]
         let acme = config.acme.clone();
         let Config {
@@ -1004,6 +1010,12 @@ impl Running {
             // With drain, the connections on older routings now draw their moment to close.
             state.reloads.send_replace(generation);
         }
+        // What the cache keeps goes on with the new configuration's proxies (src/cache.rs).
+        #[cfg(feature = "proxy-cache")]
+        {
+            let old = std::mem::replace(&mut self.proxies, proxies);
+            crate::cache::reloaded(&old, &self.proxies);
+        }
         // The files watched are the new configuration's (the roots it kept are looked at again at
         // once, as at startup).
         if let Some(watcher) = self.watcher.take() {
@@ -1064,6 +1076,8 @@ pub async fn start(config: Config) -> Result<Running> {
         ports: Vec::new(),
         stores: Vec::new(),
         watcher: None,
+        #[cfg(feature = "proxy-cache")]
+        proxies: config.proxies(),
     };
     crate::extensions::check_bindings(&config)?;
     let hooks = Hooks::new(&config);
@@ -1385,14 +1399,15 @@ enum Mode {
 /// hyper's connection builders, one set per listener for the life of the process: each connection
 /// borrows the one for its protocol, none is cloned per connection.
 struct Builders {
-    auto: auto::Builder<TokioExecutor>,
-    h1: auto::Builder<TokioExecutor>,
-    h2: auto::Builder<TokioExecutor>,
+    auto: auto::Builder<StreamTasks>,
+    h1: auto::Builder<StreamTasks>,
+    h2: auto::Builder<StreamTasks>,
 }
 
 impl Builders {
     fn new(limits: &Limits) -> Builders {
-        let mut builder = auto::Builder::new(TokioExecutor::new());
+        // The tasks of the HTTP/2 streams run under the stall limit (src/guard.rs).
+        let mut builder = auto::Builder::new(StreamTasks::new(limits));
         // No header read timeout of hyper's own (it would make a timer per request; with none set
         // hyper needs no timer for HTTP/1 at all): the connection's `Activity` bounds the heads
         // instead, with one timer per connection (src/guard.rs).
@@ -1474,10 +1489,11 @@ async fn accept_loop(
                 let place = place.clone();
                 // Per request only this connection's own reference counts change.
                 service_fn(move |mut request: Request<Incoming>| {
-                    // The request counts as in progress until its response body ends.
-                    let flight = activity.begin(request.version());
+                    // The request counts as in progress until its response body ends. Dropped
+                    // before its response's head on HTTP/2, its client took it back (src/guard.rs).
+                    let on_stream = request.version() == Version::HTTP_2;
+                    let asked = Asked::new(&activity, request.version());
                     let conn = conn.clone();
-                    let cut = activity.clone();
                     // Only a request that can switch protocols (hyper's `OnUpgrade`) can become a
                     // tunnel, the one that keeps the place: no extension map made for the others.
                     if request.extensions().get::<hyper::upgrade::OnUpgrade>().is_some() {
@@ -1494,12 +1510,15 @@ async fn accept_loop(
                         };
                         let request = stall_limited(request, limits.stall);
                         let (response, log) = handle_with_log(conn, request).await;
+                        let flight = asked.answered();
                         // 444 (the request filter): nothing goes out, the connection is cut.
                         if response.status().as_u16() == 444 {
-                            cut.cut();
+                            flight.connection().cut();
                         }
                         // Not boxed again: hyper takes the tracking body as it is.
-                        Ok::<_, Infallible>(response.map(|body| Tracked::new(body, Some(flight), log)))
+                        Ok::<_, Infallible>(
+                            response.map(|body| Outgoing::new(Tracked::new(body, Some(flight), log), on_stream)),
+                        )
                     }
                 })
             };
@@ -1675,7 +1694,7 @@ async fn serve_connection<I, S>(
     ends: crate::guard::Ends,
 ) where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-    S: hyper::service::Service<Request<Incoming>, Response = Response<Tracked>, Error = Infallible>
+    S: hyper::service::Service<Request<Incoming>, Response = Response<Outgoing>, Error = Infallible>
         + Clone
         + Send
         + 'static,

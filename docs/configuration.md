@@ -131,8 +131,16 @@ Accept-Encoding, Available-Dictionary`), when it is smaller than the best other 
 - The dictionary must be a file webfast has: one of the site's files now, or a version it
   replaced since it started (a deploy that rewrote or removed it: the last 16 MiB per root of
   scripts, styles, pages and data are kept). Hidden files are not used.
-- Each delta is worked out once (Zstandard level 19) and kept, at most 32 MiB of them; whoever
-  asks for it first waits for it.
+- Only on a site whose configuration sets `Use-As-Dictionary` with `header`, anywhere in its
+  block: a browser holds a file as a dictionary only when it came with that header, so on any
+  other site `Available-Dictionary` is not looked at.
+- A delta is made in the background, by one thread at a lower priority (`webfast-delta`), one
+  at a time (Zstandard level 19, 15 for a file over 1 MiB: about a second of a processor for a
+  megabyte), once per file and dictionary. The requests that come before it is ready get the
+  usual answer — after a deploy, the first for a file, and those of the next second or so. At
+  most 32 MiB of deltas are kept, those not asked for going first; a pair that gains nothing (a
+  delta no smaller than the file, or over 4 MiB) is remembered and not worked out again. Files
+  and dictionaries of up to 32 MiB.
 - Only for requests that read their answer themselves: same-origin, or a navigation (RFC 9842
   §9.3.3); a cross-origin request gets the usual answer. Not for ranges, nor in `handle_errors`.
 - Only `dcz`: `dcb` (Brotli with a dictionary) is not offered, the Rust Brotli encoder has no
@@ -274,32 +282,45 @@ example.com {
 - The first client gets the answer as it comes, and the cache keeps its frames on the side; once
   it has ended whole, a background thread stores it: each encoding the site's `encode` lists is
   made once, at the highest level (zstd 19, Brotli 11, gzip 9), and an upstream that sent its
-  answer encoded is asked first for its own other encodings. Every client then gets the best
-  encoding it takes, from memory, with `Age`, `Cache-Status: webfast; hit; ttl=<seconds>` and 304
-  for its ETag or Last-Modified; HEAD is answered from what GET stored.
+  answer encoded is asked first for its own other encodings. An answer that comes again with the
+  content that is stored already (a client's `no-cache` fetched it, a revalidation was answered
+  in full) keeps the bodies it has: nothing is compressed or asked for again. Every client then
+  gets the best encoding it takes, from memory, with `Age`,
+  `Cache-Status: webfast; hit; ttl=<seconds>` and 304 for its ETag or Last-Modified; HEAD is
+  answered from what GET stored.
 - Past its freshness, within `stale` (or the answer's own `stale-while-revalidate`), an answer is
   still given as it is (`Cache-Status: …; fwd=stale`) while one conditional request brings it up
   to date in the background; within `stale` (or `stale-if-error`) it also answers in place of an
   upstream that fails or answers 5xx (`fwd-status=<status>`). `must-revalidate` turns both off.
-- The client's own Cache-Control counts (`mode strict`: the plugin's default, and the only mode
-  here): `no-cache`, or a `max-age` the stored answer is older than, goes to the upstream and keeps
-  what it brings; `no-store` keeps nothing; `only-if-cached` gets 504 when nothing is stored. A
-  browser's reload sends `max-age=0`, so it reaches the upstream.
-- A POST, PUT, PATCH or DELETE drops what is stored for its URI. Ranges, WebSocket and requests for
-  an event stream pass through; so do request URIs (path and query) that `regex { exclude
-  <regexp> }` matches.
+- The client's own Cache-Control counts (`mode strict`, the plugin's default): `no-cache`, or a
+  `max-age` the stored answer is older than, goes to the upstream and keeps what it brings;
+  `no-store` keeps nothing; `only-if-cached` gets 504 when nothing is stored. A browser's reload
+  sends `max-age=0`, so it reaches the upstream — as does the request of anybody who writes the
+  header. With `mode bypass_request` the requests' Cache-Control is not read: what is stored
+  answers while it is fresh, whatever a client asks.
+- A POST, PUT, PATCH or DELETE drops what is stored for its URI once the upstream has answered it
+  2xx or 3xx (RFC 9111 §4.4); one that is refused there, or answered before it, drops nothing.
+- A GET that carries a body (a `Content-Length` over 0 or a `Transfer-Encoding` says so) goes to
+  the upstream each time, and its answer is not kept: the body is no part of the key. One that
+  has not ended and says nothing of a body (HTTP/2, HTTP/3: most often only its end has yet to
+  come) is answered from what is stored, and what the upstream answers it is not kept.
+- Ranges, WebSocket and requests for an event stream pass through; so do request URIs (path and
+  query) that `regex { exclude <regexp> }` matches.
 - As with any shared cache, an answer that differs from one user to another must say so: `private`
   or `no-store`, a Set-Cookie, or `Vary: Cookie`. The cache comes before `rate_limit` in the
   directive order (as in Caddy), so answers from it are not counted.
 - Misses are not collapsed: until an answer is stored, every request for it goes to the upstream.
 - `WEB_PROXY_CACHE_MEMORY` (64 MiB; `off`: nothing is kept) is what the stored answers take,
-  every encoding counted; past it, those not asked for since eviction last passed go first. The
-  cache outlives a reload.
+  every encoding counted, and with each the request it is asked again by; past it, those not
+  asked for since eviction last passed go first.
+- The cache outlives a reload. What is stored goes on with the new configuration: it is asked
+  about again by its `reverse_proxy` to the same upstreams (as the Caddyfile names them), and
+  what came from upstreams that no `reverse_proxy` names any more is dropped.
 - Background requests (revalidations, the upstream's own encodings) carry the headers of the
   request that brought the answer, without its client's address, credentials and cookies.
 - `cache_name` is the name in `Cache-Status`. Not supported: the plugin's storages (`redis`,
   `badger`, `nuts`, `otter`, `olric`, `etcd`: the cache is in memory), `cdn`, `api`, `key`,
-  `cache_keys` and the other modes.
+  `cache_keys`, and the modes that set aside what an answer says (`bypass`, `bypass_response`).
 
 ### Automatic certificates
 
@@ -379,7 +400,7 @@ api.example.com {
 | `refresh <duration>` in `crl`, `ocsp` | a list's URL is fetched again this often, and a responder's answer asked for again after this long at the latest (`1h`, at least `10s`) |
 | `required` in `crl`, `ocsp` | a certificate this way says nothing of is refused. Without it — the default — only a certificate called revoked is |
 | `max_stale <duration>` in `crl`, `ocsp` | with `required`: what a URL or responder said last is gone by this long while it says nothing; unset: until its own `nextUpdate` |
-| `check leaf\|chain` in `revocation` | the client's certificate alone is looked up (`leaf`, the default), or the intermediate ones too |
+| `check leaf\|chain` in `revocation` | the client's certificate alone is looked up (`leaf`, the default), or the intermediate ones too: those of the path from it to the pool, as the handshake's verification builds it, whatever else the client shows |
 
 ```caddyfile
 revocation {
@@ -420,6 +441,9 @@ revocation {
   nobody there. The lists the configuration names are loaded beforehand and looked through
   in the handshake. A responder, and a list a certificate names itself, can only be asked once
   the certificate is seen: right after the handshake, before the connection's first request.
+  They are asked about the certificates of the path to the pool, which is built again the way
+  the handshake built it. A client may show any certificates beside its own; one that is no
+  part of that path is not looked at, and the list and the responder it names are not asked.
   A certificate refused then gets the connection closed, which a client sees as a connection
   that ends before its answer, not as a failed handshake. The first connection of a
   certificate waits for the answer (a responder 5 seconds at most, a list 10); the following
@@ -704,8 +728,11 @@ reverse_proxy https://app.internal {
 ```
 
 - **One connection per upstream address** for HTTP/2 and for HTTP/3, shared by the requests to
-  it; the requests past what the upstream lets run side by side on it wait for one to end (Go's
-  transport, so Caddy, opens a second connection there). Over HTTP/1.1 a connection carries one
+  it. Over HTTP/2, when it carries as many requests as the upstream lets run side by side on one
+  connection (its `SETTINGS_MAX_CONCURRENT_STREAMS`; 250 at the most), the next ones go on
+  another, as Go's transport has it for Caddy; the first connection takes them again when it has
+  room, and the others close when they have carried nothing for `keepalive`. Over HTTP/3 the
+  requests past the upstream's limit wait for one to end. Over HTTP/1.1 a connection carries one
   request at a time and is kept for the next. `keepalive` (2 minutes) is how long a connection
   with no request is kept; `keepalive off` makes a connection for every request.
 - **The host of a request** is its `:authority` over HTTP/2 and HTTP/3: what Host would be over
@@ -1172,9 +1199,11 @@ Those an answer shows are checked by `compat/`:
 - TLS to an upstream verifies against the Mozilla roots built into the binary, where Caddy
   takes the system's store (the image has none). With a placeholder in `tls_server_name` the
   connections are kept, apart by name; Caddy makes a transport for every such request.
-- HTTP/2 and HTTP/3 to an upstream use one connection per upstream address, and requests past
-  the upstream's limit of streams wait; Caddy opens more connections. `h2c://` upstreams with
-  TLS in the transport are an error (Caddy speaks HTTP/2 over that TLS).
+- HTTP/2 to an upstream: a connection carries 250 requests at the most, and fewer when the
+  upstream takes fewer; Caddy has the upstream's limit alone. The upstream may send 2 MiB of a
+  response before the client has read it (Caddy: 4 MiB), and 1 GiB over all the responses of
+  the connection, as Caddy. `h2c://` upstreams with TLS in the transport are an error (Caddy
+  speaks HTTP/2 over that TLS).
 - As in Caddy 2.11.9, a response that `encode` could have compressed says `Vary:
   Accept-Encoding` also when it goes out as it is (the client asked for no encoding, or a HEAD),
   and so does a 304: a shared cache in front must not give one client's answer to the next
@@ -1251,7 +1280,7 @@ its own, documented there; a variable of a module the binary was built without s
 | `WEB_DNS_IPV6`                     | `on`        | `off`: upstream names are resolved to IPv4 addresses only |
 | `WEB_MAX_CONNECTIONS`              | `16384`     | open connections, TCP and QUIC together, a WebSocket tunnel on an HTTP/2 stream being one more; `0`: no limit                                                                                                                                                      |
 | `WEB_MAX_CONNECTIONS_PER_IP`       | `256`       | open connections per client address (an IPv6 /64 is one; trusted proxies are exempt), a WebSocket tunnel on an HTTP/2 stream being one more; `0`: no limit                                                                                                         |
-| `WEB_STALL_TIMEOUT`                | `30s`       | a response the client stops taking, or a request body it stops sending, for this long ends it                                                                                                                                                                      |
+| `WEB_STALL_TIMEOUT`                | `30s`       | a response the client stops taking, or a request body it stops sending, for this long ends it (on HTTP/2 the stream alone, when only it is not taken)                                                                                                              |
 | `WEB_TCP_CONGESTION`               | `bbr`       | TCP congestion control for the clients' connections; `system`: the kernel's default                                                                                                                                                                                |
 | `WEB_LOG_FLUSH_MS`                 | `10`        | access log lines are written in batches this often by a background thread; a full queue drops lines (counted) instead of slowing requests                                                                                                                          |
 

@@ -673,6 +673,19 @@ impl FileStore {
         })
     }
 
+    /// Whether the store has the file whose SHA-256 is `hash` (see `dictionary`), and `allowed`
+    /// takes its path: what a request asks before a delta, without the file's bytes.
+    pub fn is_dictionary(&self, hash: &[u8; 32], allowed: impl FnOnce(&str) -> bool) -> bool {
+        if let Some((key, _)) = self.files().by_sha256.get(hash) {
+            return allowed(key);
+        }
+        let previous = self.previous.lock().unwrap_or_else(PoisonError::into_inner);
+        previous
+            .iter()
+            .find(|p| &p.sha256 == hash)
+            .is_some_and(|p| allowed(&p.key))
+    }
+
     /// Keeps `replaced` (files a rescan replaced or removed) as dictionaries, the oldest going when
     /// there is no room.
     fn keep_previous(&self, replaced: Vec<(String, Arc<FileEntry>)>) {

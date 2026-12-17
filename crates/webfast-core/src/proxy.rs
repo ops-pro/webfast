@@ -120,14 +120,27 @@ fn is_hop(name: &str) -> bool {
     )
 }
 
-/// Whether the Connection field(s) list `name` (a lowercase field name): such a field is this
-/// hop's too (RFC 9110 §7.6.1). Tokens are compared where they are: no name made of them.
-fn connection_lists(connection: &http::header::GetAll<'_, HeaderValue>, name: &str) -> bool {
+/// The names a Connection field lists, as written: such a field is this hop's too (RFC 9110
+/// §7.6.1), and goes with the hop-by-hop ones.
+fn listed(connection: &HeaderValue) -> impl Iterator<Item = &str> {
     connection
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|token| token.trim().eq_ignore_ascii_case(name))
+        .to_str()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Takes the fields that `connection` lists off `headers`: one look into the map for each name
+/// listed (the map finds a name whatever its case, and has none for a token that is no name).
+/// Not a look through the list for every field: the client writes the list, and one of
+/// thousands of names cost a request with many fields a millisecond and more of the thread.
+fn remove_listed<'c>(headers: &mut HeaderMap, connection: impl IntoIterator<Item = &'c HeaderValue>) {
+    for value in connection {
+        for name in listed(value) {
+            headers.remove(name);
+        }
+    }
 }
 
 /// Headers that name the client or where it comes from, which proxies and CDNs set and upstreams
@@ -152,43 +165,41 @@ pub const CLIENT_IDENTITY_HEADERS: &[&str] = &[
 /// The headers the proxy writes itself (`forwarded_headers`).
 const FORWARDED_HEADERS: &[&str] = &["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
 
-/// Whether a (lowercase) request field is not copied to the upstream: hop-by-hop, listed by the
-/// Connection field, one the proxy writes itself (`FORWARDED_HEADERS`), a client-identity header
-/// from a peer that is no trusted proxy, or a look-alike of one of those from anyone (no proxy
-/// writes `X_Real_IP`).
-fn is_withheld(name: &str, connection: &http::header::GetAll<'_, HeaderValue>, trusted: bool) -> bool {
+/// Whether a (lowercase) request field is not copied to the upstream: hop-by-hop, one the proxy
+/// writes itself (`FORWARDED_HEADERS`), a client-identity header from a peer that is no trusted
+/// proxy, or a look-alike of one of those from anyone (no proxy writes `X_Real_IP`). What the
+/// Connection field lists goes after the copy (`remove_listed`).
+fn is_withheld(name: &str, trusted: bool) -> bool {
     if is_hop(name) || FORWARDED_HEADERS.contains(&name) {
         return true;
     }
     if !trusted && CLIENT_IDENTITY_HEADERS.contains(&name) {
         return true;
     }
-    if name.bytes().any(|c| c == b'_' || c == b'.')
+    name.bytes().any(|c| c == b'_' || c == b'.')
         && CLIENT_IDENTITY_HEADERS
             .iter()
             .chain(FORWARDED_HEADERS)
             .any(|real| same_cgi_name(name, real))
-    {
-        return true;
-    }
-    connection_lists(connection, name)
 }
 
-/// The request's fields as they go to the upstream, without those `is_withheld` names, in one
-/// pass: no copy of the map pruned afterwards, no probe for each name that could be there. The
-/// map has room for `spare` more fields (X-Forwarded-*, Host, `header_up`) without growing; hyper
-/// reuses the sent map for the response's headers, so spare room serves there too.
+/// The request's fields as they go to the upstream, without those `is_withheld` names and those
+/// its Connection field lists: one pass over the fields, with no probe for each name that could
+/// be there, and one look for each name listed (a request rarely lists one that is not
+/// hop-by-hop anyway). The map has room for `spare` more fields (X-Forwarded-*, Host,
+/// `header_up`) without growing; hyper reuses the sent map for the response's headers, so spare
+/// room serves there too.
 fn forwardable_headers(ctx: &Ctx, spare: usize) -> HeaderMap {
     let from = &ctx.req.headers;
-    let connection = from.get_all(CONNECTION);
     let trusted = ctx.conn.trusted;
     let mut headers = HeaderMap::with_capacity(from.len() + spare);
     // `iter` gives a multi-valued field one value at a time: `append` keeps them all.
     for (name, value) in from.iter() {
-        if !is_withheld(name.as_str(), &connection, trusted) {
+        if !is_withheld(name.as_str(), trusted) {
             headers.append(name.clone(), value.clone());
         }
     }
+    remove_listed(&mut headers, from.get_all(CONNECTION));
     headers
 }
 
@@ -228,44 +239,44 @@ pub fn remove_lookalikes<S: AsRef<str>>(headers: &mut HeaderMap, names: &[S]) {
 
 /// Takes the hop-by-hop fields and those the Connection field lists off a response. One pass over
 /// the names present (a response has 5–10, with none or two of them: `Connection: keep-alive` and
-/// its `Keep-Alive`) instead of a probe for each name that could be there; the names found are
-/// kept on the stack, and only a response that lists more than fit takes a `Vec`.
+/// its `Keep-Alive`) instead of a probe for each name that could be there, the names found kept
+/// on the stack; then one look for each name the Connection field lists.
 pub(crate) fn remove_hop_headers(headers: &mut HeaderMap) {
-    const FIT: usize = 8;
-    let mut found: [Option<HeaderName>; FIT] = [const { None }; FIT];
+    // There are ten hop-by-hop names (`is_hop`), and a map has each name once.
+    const HOPS: usize = 10;
+    let mut found: [Option<HeaderName>; HOPS] = [const { None }; HOPS];
     let mut n = 0;
-    let mut more: Vec<HeaderName> = Vec::new();
-    {
-        let connection = headers.get_all(CONNECTION);
-        for name in headers.keys() {
-            if is_hop(name.as_str()) || connection_lists(&connection, name.as_str()) {
-                if n < FIT {
-                    found[n] = Some(name.clone());
-                    n += 1;
-                } else {
-                    more.push(name.clone());
-                }
-            }
+    for name in headers.keys() {
+        if n < HOPS && is_hop(name.as_str()) {
+            found[n] = Some(name.clone());
+            n += 1;
         }
     }
+    // The Connection field is read once it is out of the map: the first is taken out of it, and
+    // others, when there are any (there is nearly always one), are handles to the same bytes.
+    let mut connection = headers.get_all(CONNECTION).iter();
+    let more: Vec<HeaderValue> = match connection.next() {
+        Some(_) => connection.cloned().collect(),
+        None => Vec::new(),
+    };
+    let first = headers.remove(CONNECTION);
     for name in found.iter_mut().take(n) {
         if let Some(name) = name.take() {
             headers.remove(name);
         }
     }
-    for name in more {
-        headers.remove(name);
-    }
+    remove_listed(headers, first.iter().chain(&more));
 }
 
 /// The protocol a request asks to switch to (`Connection: upgrade` and an `Upgrade` field), e.g.
 /// `websocket`.
 fn upgrade_of(headers: &HeaderMap) -> Option<HeaderValue> {
-    if connection_lists(&headers.get_all(CONNECTION), "upgrade") {
-        headers.get(UPGRADE).cloned()
-    } else {
-        None
-    }
+    let upgrades = headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(listed)
+        .any(|name| name.eq_ignore_ascii_case("upgrade"));
+    if upgrades { headers.get(UPGRADE).cloned() } else { None }
 }
 
 fn is_websocket(protocol: &HeaderValue) -> bool {
@@ -1121,7 +1132,7 @@ mod tests {
         assert!(h.contains_key("j"));
     }
 
-    fn ctx_from(peer: &str, trusted: bool, headers: &[(&'static str, &str)]) -> Ctx {
+    fn ctx_from(peer: &str, trusted: bool, headers: &[(&str, &str)]) -> Ctx {
         let conn = std::sync::Arc::new(crate::handler::ConnInfo {
             remote: peer.parse().unwrap(),
             tls: false,
@@ -1226,6 +1237,71 @@ mod tests {
     }
 
     #[test]
+    fn a_long_connection_list_takes_what_it_names_and_nothing_else() {
+        // A hundred fields and two lists of thousands of names: a few of them are fields of the
+        // request (in another case, among spaces), most are not, and some are no names at all.
+        let fields: Vec<String> = (0..100).map(|i| format!("x-field-{i}")).collect();
+        let mut first: Vec<String> = (0..3000).map(|i| format!("y{i}")).collect();
+        first.insert(1500, "X-Field-7".to_string());
+        first.insert(10, "  x-FIELD-42\t".to_string());
+        first.extend(["", " ", "no name", "\"x-field-1\"", "x-field-", "x-field-100"].map(String::from));
+        let mut second: Vec<String> = (0..3000).map(|i| format!("z{i}")).collect();
+        second.push("x-field-99".to_string());
+        let (first, second) = (first.join(","), second.join(", "));
+        let mut sent: Vec<(&str, &str)> = fields.iter().map(|name| (name.as_str(), "1")).collect();
+        sent.push(("connection", &first));
+        sent.push(("connection", &second));
+        let ctx = ctx_from("203.0.113.9:4000", false, &sent);
+        let headers = to_upstream(&ctx);
+        for (i, name) in fields.iter().enumerate() {
+            let listed = [7, 42, 99].contains(&i);
+            assert_eq!(headers.contains_key(name.as_str()), !listed, "{name}");
+        }
+        assert!(headers.get("connection").is_none());
+        // The fields that stay, X-Forwarded-For / -Proto / -Host and Host.
+        assert_eq!(headers.len(), 97 + 4, "{:?}", headers.keys().collect::<Vec<_>>());
+        assert_eq!(ctx.req.headers.len(), 100 + 2 + 1, "the request's own map is untouched");
+
+        // The same lists on a response.
+        let mut answer = HeaderMap::new();
+        for name in &fields {
+            answer.insert(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        answer.append(CONNECTION, HeaderValue::from_str(&first).unwrap());
+        answer.append(CONNECTION, HeaderValue::from_str(&second).unwrap());
+        remove_hop_headers(&mut answer);
+        assert_eq!(answer.len(), 97, "{:?}", answer.keys().collect::<Vec<_>>());
+        for i in [7, 42, 99] {
+            assert!(!answer.contains_key(fields[i].as_str()), "{}", fields[i]);
+        }
+    }
+
+    #[test]
+    fn a_request_asks_to_switch_protocols_by_both_fields() {
+        let asks = |headers: &[(&str, &str)]| upgrade_of(&ctx_from("203.0.113.9:4000", false, headers).req.headers);
+        assert_eq!(
+            asks(&[("connection", "keep-alive, Upgrade"), ("upgrade", "websocket")]).unwrap(),
+            "websocket"
+        );
+        // The list may come in several fields.
+        assert!(
+            asks(&[
+                ("connection", "keep-alive"),
+                ("connection", "upgrade"),
+                ("upgrade", "websocket")
+            ])
+            .is_some()
+        );
+        assert!(asks(&[("connection", "keep-alive"), ("upgrade", "websocket")]).is_none());
+        assert!(asks(&[("connection", "upgraded"), ("upgrade", "websocket")]).is_none());
+        assert!(asks(&[("connection", "upgrade")]).is_none());
+        assert!(asks(&[("upgrade", "websocket")]).is_none());
+    }
+
+    #[test]
     fn look_alikes_of_identity_headers_come_from_no_one() {
         let sent = [
             ("x_real_ip", "6.6.6.6"),
@@ -1260,5 +1336,63 @@ mod tests {
         remove_lookalikes(&mut h, &["x-user"]);
         assert_eq!(h.len(), 1);
         assert_eq!(h["x-user"], "real");
+    }
+
+    /// What making the headers for the upstream costs a request (docs/performance.md, Upstreams):
+    /// `cargo test --release --lib -- --ignored cost:: --nocapture`.
+    mod cost {
+        use super::*;
+        use std::hint::black_box;
+
+        fn time(label: &str, sent: &[(&str, &str)]) {
+            let ctx = ctx_from("203.0.113.9:4000", false, sent);
+            let n = 20_000u32;
+            let started = Instant::now();
+            for _ in 0..n {
+                black_box(to_upstream(black_box(&ctx)));
+            }
+            let took = started.elapsed();
+            println!(
+                "{label:<44} {:>8.2} us per request",
+                took.as_nanos() as f64 / f64::from(n) / 1000.0
+            );
+        }
+
+        #[test]
+        #[ignore]
+        fn of_the_headers_for_an_upstream() {
+            let browser = [
+                (
+                    "user-agent",
+                    "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+                ),
+                (
+                    "accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ),
+                ("accept-language", "en-US,en;q=0.5"),
+                ("accept-encoding", "gzip, deflate, br, zstd"),
+                ("cookie", "session=0123456789abcdef0123456789abcdef; theme=dark"),
+                ("upgrade-insecure-requests", "1"),
+                ("sec-fetch-dest", "document"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-site", "none"),
+                ("priority", "u=0, i"),
+            ];
+            time("a browser's request", &browser);
+            let mut kept = browser.to_vec();
+            kept.push(("connection", "keep-alive"));
+            time("the same with Connection: keep-alive", &kept);
+
+            let fields: Vec<String> = (0..80).map(|i| format!("a{i}")).collect();
+            let many: Vec<(&str, &str)> = fields.iter().map(|name| (name.as_str(), "1")).collect();
+            time("80 fields", &many);
+            for names in [1300usize, 5000] {
+                let list = (0..names).map(|i| format!("x{i:06}")).collect::<Vec<_>>().join(",");
+                let mut listing = many.clone();
+                listing.push(("connection", &list));
+                time(&format!("80 fields, Connection lists {names} names"), &listing);
+            }
+        }
     }
 }

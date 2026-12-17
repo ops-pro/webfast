@@ -213,8 +213,9 @@ know, and its routes run `Handler::Extension(Arc<dyn RouteHandler>)`.
 ### Background work through one worker shape
 
 Three extensions run a thread: the cache's `web-cache`, the variants' `webfast-compress`, the rate
-limit's `web-ratelimit`; the JWKS and spec refreshers run on the tokio runtime. The threads share
-a shape, and the code, in `src/background.rs`:
+limit's `web-ratelimit`; so do the deltas of the compression dictionaries (`webfast-delta`,
+src/deltas.rs), which are no extension; the JWKS and spec refreshers run on the tokio runtime.
+The threads share a shape, and the code, in `src/background.rs`:
 
 ```rust
 pub struct Worker<J> { … }

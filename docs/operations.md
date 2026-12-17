@@ -314,10 +314,11 @@ and 1–2 MB of memory per download under way.
 ### The proxy cache
 
 `cache` (docs/configuration.md, Proxy cache) holds proxied answers in memory besides the site
-files: at most `WEB_PROXY_CACHE_MEMORY` (64 MiB), every encoding of an answer counted. Its
-background thread (`web-cache`) compresses at the highest levels, so a stored answer costs CPU
-once, there and not on the connections' threads; a full queue of answers to store (64) drops the
-newest, logged once a minute.
+files: at most `WEB_PROXY_CACHE_MEMORY` (64 MiB), every encoding of an answer counted, and the
+request it is asked again by. Its background thread (`web-cache`) compresses at the highest
+levels, so a stored answer costs CPU once, there and not on the connections' threads — once
+also when the same content comes again, which keeps the bodies it has; a full queue of answers
+to store (64) drops the newest, logged once a minute.
 
 ### Compressed variants
 
@@ -400,6 +401,7 @@ What keeps one client from holding the server:
 | Connections opened and left silent                    | every protocol must send its first request within `read_header` of the connection's start                                                                         |
 | Idle keep-alive connections                           | `timeouts { idle }` (5 min, Caddy's default) with no request in progress: graceful close (GOAWAY); one that has not finished 10 s later is cut. On HTTP/1.1 the shorter of `idle` and `read_header` applies between requests (the next head is due within `read_header`) |
 | Slow reader: a response the client stops taking       | `WEB_STALL_TIMEOUT` (30 s) with the socket accepting nothing (HTTP/3: the stream) cuts the connection; a slow but moving download is fine                         |
+| HTTP/2 slow read: a stream the client gives no window | flow control stops the response while the socket stays free, so the stream's own bytes are the measure: none of them gone out for `WEB_STALL_TIMEOUT` with a frame waiting, and the stream is reset (CANCEL), its request to the upstream let go; the connection and its other streams go on |
 | Slow sender: a request body the client stops sending  | `WEB_STALL_TIMEOUT` with no body data arriving ends the body; the proxy answers 408 and the upstream connection is freed                                          |
 | Large request bodies                                  | `request_body { max_size }` (as Caddy's): a Content-Length over it gets 413 before the upstream is called; a body that grows past it ends there, 413              |
 | A Host that names no host (`..`, `a/b`, `user@x`)     | 400 before the routes, the connection closed (HTTP/1.1); also two Hosts, or a Host and an `:authority` (or absolute target) for different hosts — the authority is the one used |
@@ -413,6 +415,12 @@ What keeps one client from holding the server:
 | Large request headers (giant cookies, tokens)         | over `max_header_size` (16 KiB by default, as Caddy; each field counted as its name, value and 32 bytes): 431 on HTTP/1.1, HTTP/2 and HTTP/3 alike |
 | HTTP/3 headers of any size (h3 buffers a frame whole) | frames other than DATA over 64 KiB (or `max_header_size`, if larger) end the stream (`H3_EXCESSIVE_LOAD`), also on the control and QPACK streams; `SETTINGS_MAX_FIELD_SECTION_SIZE` is `max_header_size` |
 | QUIC handshake floods from spoofed addresses          | with 64 handshakes under way, unproven addresses get a Retry first; at most 4096 handshakes queued, 32 MB of their packets                                        |
-| HTTP/2 Rapid Reset, CONTINUATION flood, MadeYouReset  | h2 0.4.20 or later; 250 streams per connection, headers up to `max_header_size`                                                                                    |
+| HTTP/2 Rapid Reset, CONTINUATION flood, MadeYouReset  | h2 0.4.20 or later; 250 streams per connection, headers up to `max_header_size`. Resets that come after the request went on (h2 counts only those before): a connection that takes back half of its requests, 250 at the least, each within a second of asking and before any response, is closed (GOAWAY), and cut after 250 more — Envoy's rule for premature resets |
 | A file that one request would make the server unpack  | LZ4 only for files of up to 1 MiB, so `Range: bytes=0-0` decompresses at most that                                                                                |
+| Several ranges of a large file, asked for and not read | a multipart answer is sent from the file's own bytes in memory: a request holds the lines between the parts, no copy of the file                                  |
+| A large body for `encode` to compress                 | 64 KiB at a turn, the thread serving its other connections between two parts; up to 1 MiB of known length is compressed whole, on the blocking pool               |
+| `Available-Dictionary` naming any file of the site    | deltas only on a site that sets `Use-As-Dictionary`, made by one thread at a lower priority, once per file and dictionary; no request waits for one               |
+| Responses over a shared HTTP/2 upstream connection that their clients do not read | each holds 2 MiB at the proxy, and the connection takes 1 GiB of them. It carries 250 requests at the most (the next go on another connection), so its other requests do not wait |
+| A `Connection` header naming thousands of fields      | one lookup for each name (40 ns): the largest head `max_header_size` lets in by default costs about 0.2 ms                                                         |
+| Requests made to empty `cache`, or to fill or busy it | a POST or DELETE drops a stored answer only when the upstream took it (2xx, 3xx); a GET with a body is not kept; an entry counts the request it was asked with; an answer fetched again unchanged (`no-cache`) is not compressed again, and `mode bypass_request` keeps such requests from the upstream too |
 | WebSocket tunnels held open                           | a tunnel keeps its connection's place, so the connection limits count it (on an HTTP/2 stream it takes a place of its own: 429 or 503 when there is none); the idle timeout ends with the handshake (a quiet socket is a live one); keepalive probes find a client or an upstream that vanished after about 90 s; `stream_timeout` bounds its life |

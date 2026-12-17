@@ -488,6 +488,11 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                 "files are served from memory and need a site root: add `root * <dir>`"
             ));
         }
+        if declares_dictionaries(&routes) {
+            each_file_server(&routes, &mut |files| {
+                files.dictionaries.store(true, std::sync::atomic::Ordering::Relaxed)
+            });
+        }
         let routes: Arc<[Route]> = routes.into();
         for address in addresses {
             let port = match (address.port, address.scheme.as_deref()) {
@@ -2093,6 +2098,32 @@ fn compile_directive(line: &Line, scope: &Scope, cx: &mut Cx, site: &mut SiteCx)
     }
 }
 
+/// Whether a `header` of these routes, at any depth, sets `Use-As-Dictionary` (RFC 9842): the
+/// site declares compression dictionaries, so its file servers may answer with deltas to them
+/// (src/deltas.rs). Whatever the directive's matcher: this is whether the site uses them at all.
+fn declares_dictionaries(routes: &[Route]) -> bool {
+    routes.iter().any(|route| match &route.handler {
+        Handler::Header { ops, .. } => ops.iter().any(|op| match op {
+            HeaderOp::Set(name, _) | HeaderOp::Add(name, _) | HeaderOp::Default(name, _) => {
+                name.as_str() == "use-as-dictionary"
+            }
+            HeaderOp::Delete(_) | HeaderOp::DeletePrefix(_) => false,
+        }),
+        Handler::Subroute(list) => declares_dictionaries(list),
+        _ => false,
+    })
+}
+
+fn each_file_server(routes: &[Route], f: &mut dyn FnMut(&FileServer)) {
+    for route in routes {
+        match &route.handler {
+            Handler::Files(files) => f(files),
+            Handler::Subroute(list) => each_file_server(list, f),
+            _ => {}
+        }
+    }
+}
+
 fn parse_header_op(tokens: &[Token], at: &Location) -> Result<HeaderOp> {
     let field = &tokens[0];
     let (kind, name) = match field.text.chars().next() {
@@ -2366,6 +2397,9 @@ impl Config {
         for server in &self.servers {
             for site in &server.sites {
                 walk(&site.routes, &mut out);
+                if let Some(errors) = &site.errors {
+                    walk(errors, &mut out);
+                }
             }
         }
         out
@@ -3193,12 +3227,14 @@ fn parse_cache_options(block: &[Line], settings: &mut crate::cache::Settings) ->
                 }
             }
             "mode" => {
-                if one()?.text != "strict" {
-                    bail!(at_err(
+                settings.bypass_request = match one()?.text.as_str() {
+                    "strict" => false,
+                    "bypass_request" => true,
+                    _ => bail!(at_err(
                         &sub.at,
-                        "cache: only `mode strict` (the cache follows RFC 9111 for requests and responses)"
-                    ));
-                }
+                        "cache: `mode strict` (RFC 9111 for requests and responses) or `mode bypass_request` (the requests' Cache-Control is not read); what a response says is always gone by"
+                    )),
+                };
             }
             "badger" | "etcd" | "nuts" | "olric" | "otter" | "redis" | "simplefs" | "storers" => bail!(at_err(
                 &sub.at,
@@ -3654,6 +3690,22 @@ mod tests {
         assert!(matches!(&matchers[..], [Matcher::ErrorStatus(r)] if r == &[(404, 404), (500, 599)]));
         assert!(errors[1].matcher.is_none(), "the catch-all last");
         assert_eq!(names(&site.routes), ["respond"], "error blocks are not in the chain");
+    }
+
+    #[test]
+    fn the_proxies_of_a_configuration_are_those_of_handle_errors_too() {
+        // What is done for every `reverse_proxy` (its names resolved, its servers checked, what
+        // the cache keeps of it handed on at a reload) is done for one that answers an error.
+        let config = compile_text(
+            ":8080 {\n\treverse_proxy /api/* 127.0.0.1:9000\n\thandle_errors {\n\t\treverse_proxy 127.0.0.1:9001\n\t}\n}\n",
+        )
+        .unwrap();
+        let upstreams: Vec<String> = config
+            .proxies()
+            .iter()
+            .map(|proxy| proxy.upstreams[0].to_string())
+            .collect();
+        assert_eq!(upstreams, ["127.0.0.1:9000", "127.0.0.1:9001"]);
     }
 
     #[test]

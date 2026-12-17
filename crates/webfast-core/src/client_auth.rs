@@ -18,7 +18,9 @@
 //! `ocsp` asks the authority's responder about each certificate (src/client_auth/ocsp.rs). rustls
 //! verifies inside the handshake and waits for nobody, so the responder is asked after it, before
 //! the connection's first request (`Policy::status`, src/server.rs); an answer is kept until its
-//! `nextUpdate`, and asked for again after `refresh` at the latest.
+//! `nextUpdate`, and asked for again after `refresh` at the latest. What is asked about are the
+//! certificates of the path to the pool, built again as the handshake built it (`path`): a
+//! client shows what it likes beside its certificate, and none of that is gone by.
 //!
 //! TCP only. Over QUIC a configuration is chosen before the name is known (rustls 0.23, quinn
 //! 0.11), so HTTP/3 asks for no certificate, and a request for a site with `client_auth` that
@@ -54,8 +56,6 @@ const OCSP_LIMIT: usize = 256 << 10;
 const OCSP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Answers kept, by certificate; past this many those that have run out are dropped.
 const OCSP_KEPT: usize = 16_384;
-/// A chain is followed this many certificates up.
-const CHAIN: usize = 8;
 /// A list a certificate names is waited for this long by the connection that needs it first.
 const NAMED_TIMEOUT: Duration = Duration::from_secs(10);
 /// Lists that certificates name, by URL: at most this many are kept.
@@ -371,6 +371,55 @@ impl Clients {
     }
 }
 
+/// The certificates from `first`, a client's, to one of the pool's (`roots`), each issued by the
+/// next: the path webpki builds through what the client showed with it (`shown`), the way the
+/// handshake's verifier built it — every certificate on it within its time, an authority's where
+/// it issues, and signed by the next.
+///
+/// The path is not to be read off what the client showed: a certificate with an authority's name
+/// and key is anybody's to write, with lists and a responder of the writer's own in it. Taken for
+/// the issuer, it would have those asked — at addresses of the client's choosing — and the
+/// authority's own certificate, which may be taken back, would never be asked about.
+fn path(
+    first: &CertificateDer<'static>,
+    shown: &[CertificateDer<'static>],
+    roots: &[CertificateDer<'static>],
+    algorithms: WebPkiSupportedAlgorithms,
+) -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+    // The pool as rustls takes it (`RootCertStore::add`): what is no authority's certificate is
+    // in no path.
+    let (anchors, certs): (Vec<_>, Vec<_>) = roots
+        .iter()
+        .filter_map(|root| Some((webpki::anchor_from_trusted_cert(root).ok()?, root)))
+        .unzip();
+    let end = webpki::EndEntityCert::try_from(first).map_err(|error| error.to_string())?;
+    let verified = end
+        .verify_for_usage(
+            algorithms.all,
+            &anchors,
+            shown,
+            UnixTime::now(),
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut path = vec![first.clone()];
+    path.extend(
+        verified
+            .intermediate_certificates()
+            .map(|between| between.der().into_owned()),
+    );
+    // The pool's certificate the path ends in: the one its anchor was made of.
+    let anchor = verified.anchor();
+    let last = anchors.iter().position(|known| {
+        known.subject.as_ref() == anchor.subject.as_ref()
+            && known.subject_public_key_info.as_ref() == anchor.subject_public_key_info.as_ref()
+    });
+    path.push(certs[last.ok_or("the path ends in no certificate of the pool")?].clone());
+    Ok(path)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -496,34 +545,27 @@ impl Policy {
             let loaded = material.roots.iter().filter_map(|slot| slot.items.as_ref());
             loaded.flatten().cloned().collect()
         };
-        let orphan = || Verdict::Unknown("its issuer is among neither the certificates shown nor the pool".into());
-        let mut cert: &[u8] = first;
-        for _ in 0..CHAIN {
-            let issuer = chain[1..]
-                .iter()
-                .map(|shown| (shown.as_ref(), false))
-                .chain(roots.iter().map(|root| (root.as_ref(), true)))
-                .find(|(candidate, _)| ocsp::issued_by(cert, candidate, algorithms));
+        // From the client's certificate to the pool's, each issued by the next. A certificate
+        // that no longer leads there (the pool was read again since the handshake) is refused,
+        // as a handshake would refuse it now.
+        let path = path(first, &chain[1..], &roots, algorithms)
+            .map_err(|why| format!("it does not lead to the trust pool as it is now: {why}"))?;
+        // The pool's own certificate, the last, is trusted as it is.
+        for pair in path.windows(2) {
+            let (cert, issuer) = (pair[0].as_ref(), pair[1].as_ref());
             if let Some(by) = lists {
-                let verdict = match issuer {
-                    Some((issuer, _)) => self.listed(by, cert, issuer).await,
-                    None => orphan(),
-                };
-                judged(verdict, by, "list")?;
+                judged(self.listed(by, cert, issuer).await, by, "list")?;
             }
             if let Some(by) = responder {
                 let key = sha256(cert);
-                let verdict = match (self.kept(&key), issuer) {
-                    (Some(verdict), _) => verdict,
-                    (None, Some((issuer, _))) => self.asked(by, key, cert, issuer).await,
-                    (None, None) => orphan(),
+                let verdict = match self.kept(&key) {
+                    Some(verdict) => verdict,
+                    None => self.asked(by, key, cert, issuer).await,
                 };
                 judged(verdict, by, "responder")?;
             }
-            match issuer {
-                // The pool's own certificates are trusted as they are.
-                Some((issuer, false)) if revocation.chain => cert = issuer,
-                _ => break,
+            if !revocation.chain {
+                break;
             }
         }
         Ok(())

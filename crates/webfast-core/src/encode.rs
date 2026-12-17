@@ -20,7 +20,7 @@ use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use http_body::Frame;
 use std::io::Write;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -209,8 +209,10 @@ pub const DEFAULT_TYPES: &[&str] = &[
 /// Bodies up to this size (by Content-Length) are compressed whole.
 const BUFFER_LIMIT: u64 = 1 << 20;
 
-/// Bodies larger than this are compressed on the blocking pool, so the worker thread meanwhile
-/// serves other requests (Brotli on a megabyte takes milliseconds).
+/// The most a connection's thread compresses before it turns to its other connections (gzip
+/// takes a third of a millisecond for as much, Brotli on a megabyte milliseconds). A body larger
+/// than this that is compressed whole goes to the blocking pool; a larger one, or a stream, is
+/// compressed this much at a turn (`EncodedBody`).
 const INLINE_LIMIT: usize = 64 << 10;
 
 #[derive(Debug, Clone)]
@@ -331,6 +333,8 @@ impl Encode {
             crate::body::boxed(EncodedBody {
                 inner: body,
                 encoder: Some(Encoder::new(encoding, levels, None)),
+                rest: Bytes::new(),
+                turn: 0,
             }),
         )
     }
@@ -844,46 +848,81 @@ impl Encoder {
     }
 }
 
+/// A body compressed as it is sent. The connection's thread does the compressing, `INLINE_LIMIT`
+/// of the body at a turn: then the other tasks of the thread run before the next part. A file
+/// from memory is one frame of megabytes, and compressed in one go it held the thread, and every
+/// connection on it, for 30 ms per 6 MiB (gzip, measured) — for each request for it.
 struct EncodedBody {
     inner: Body,
     encoder: Option<Encoder>,
+    /// What is left of a frame that is more than a turn's work.
+    rest: Bytes,
+    /// The bytes compressed since the thread was last given to the other tasks.
+    turn: usize,
+}
+
+impl EncodedBody {
+    /// Whether `more` bytes can be compressed in this turn; when not, the turn ends, and the task
+    /// comes back after the thread has run what else is ready and looked at its sockets and
+    /// timers. That is `yield_now`, polled once: waking the task here instead would put it back in
+    /// the queue at once, and the runtime looks at its sockets only every 61 tasks it runs — the
+    /// other connections of the thread would wait for 61 parts, not for one.
+    fn may_compress(&mut self, more: usize, cx: &mut Context<'_>) -> bool {
+        if self.turn > 0 && self.turn + more > INLINE_LIMIT {
+            self.turn = 0;
+            let _ = std::pin::pin!(tokio::task::yield_now()).poll(cx);
+            return false;
+        }
+        self.turn += more;
+        true
+    }
 }
 
 impl http_body::Body for EncodedBody {
     type Data = Bytes;
     type Error = BoxError;
 
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
         loop {
-            let Some(encoder) = self.encoder.as_mut() else {
+            if this.encoder.is_none() {
                 return Poll::Ready(None);
-            };
-            let _ = encoder;
-            match ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
-                Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        let encoder = self.encoder.as_mut().expect("checked above");
-                        match encoder.write(&data) {
-                            Ok(out) if out.is_empty() => continue,
-                            Ok(out) => return Poll::Ready(Some(Ok(Frame::data(out)))),
-                            Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
+            }
+            if this.rest.is_empty() {
+                match Pin::new(&mut this.inner).poll_frame(cx) {
+                    // The task waits for the body: the next turn starts when it comes.
+                    Poll::Pending => {
+                        this.turn = 0;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Some(Ok(frame))) => {
+                        // Trailers after compressed data would be confusing; drop them.
+                        if let Ok(data) = frame.into_data() {
+                            this.rest = data;
                         }
                     }
-                    // Trailers after compressed data would be confusing; drop them.
-                    Err(_) => continue,
-                },
-                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
-                None => {
-                    let mut encoder = self.encoder.take().expect("checked above");
-                    return match encoder.finish() {
-                        Ok(out) if out.is_empty() => Poll::Ready(None),
-                        Ok(out) => Poll::Ready(Some(Ok(Frame::data(out)))),
-                        Err(e) => Poll::Ready(Some(Err(Box::new(e)))),
-                    };
+                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                    Poll::Ready(None) => {
+                        let mut encoder = this.encoder.take().expect("checked above");
+                        return match encoder.finish() {
+                            Ok(out) if out.is_empty() => Poll::Ready(None),
+                            Ok(out) => Poll::Ready(Some(Ok(Frame::data(out)))),
+                            Err(e) => Poll::Ready(Some(Err(Box::new(e)))),
+                        };
+                    }
                 }
+                continue;
+            }
+            let part = this.rest.len().min(INLINE_LIMIT);
+            if !this.may_compress(part, cx) {
+                return Poll::Pending;
+            }
+            let part = this.rest.split_to(part);
+            let encoder = this.encoder.as_mut().expect("checked above");
+            match encoder.write(&part) {
+                Ok(out) if out.is_empty() => {}
+                Ok(out) => return Poll::Ready(Some(Ok(Frame::data(out)))),
+                Err(e) => return Poll::Ready(Some(Err(Box::new(e)))),
             }
         }
     }
@@ -1051,6 +1090,127 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), DEFAULT_TYPES.len(), "no type twice");
+    }
+
+    /// Counts how often a task is told to come back.
+    struct Woken(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `response` compressed with `encoding`, polled as a connection polls it: the frames, and
+    /// between which of them the body gave the thread away (asking to be polled again).
+    fn turns(encoding: Encoding, response: Response<Body>) -> (Vec<Bytes>, Vec<usize>) {
+        use http_body::Body as _;
+        let config = Encode {
+            formats: vec![encoding],
+            ..Encode::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let response = runtime.block_on(config.apply(Some(encoding), false, response));
+        let mut body = response.into_body();
+        let woken = std::sync::Arc::new(Woken(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let (mut frames, mut gave) = (Vec::new(), Vec::new());
+        loop {
+            let before = woken.0.load(std::sync::atomic::Ordering::Relaxed);
+            match Pin::new(&mut body).poll_frame(&mut cx) {
+                Poll::Ready(Some(frame)) => frames.push(frame.unwrap().into_data().unwrap()),
+                Poll::Ready(None) => return (frames, gave),
+                Poll::Pending => {
+                    let after = woken.0.load(std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(
+                        after,
+                        before + 1,
+                        "a body that waits for nothing asks to be polled again"
+                    );
+                    gave.push(frames.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_body_is_compressed_a_part_at_a_turn() {
+        // Text that compresses, and is not the same over and over.
+        let text: Vec<u8> = (0..3_000_000u32)
+            .flat_map(|i| [b'a' + (i % 23) as u8, b'A' + (i / 7 % 19) as u8, b' '])
+            .take((1 << 20) + 3 * INLINE_LIMIT + 1000)
+            .collect();
+        let parts = text.len().div_ceil(INLINE_LIMIT);
+        for encoding in [Encoding::Gzip, Encoding::Zstd, Encoding::Br] {
+            // A file from memory: one frame, of more than is compressed whole (BUFFER_LIMIT).
+            let mut response = Response::new(crate::body::full(text.clone()));
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(text.len()));
+            let (frames, gave) = turns(encoding, response);
+            assert_eq!(decode(encoding, &frames.concat()), text, "{encoding:?}");
+            // Before every part but the first, the thread went to the other tasks.
+            assert_eq!(gave.len(), parts - 1, "{encoding:?}");
+            // And what a part came to was sent before the next was begun.
+            assert!(gave.windows(2).all(|pair| pair[0] < pair[1]), "{encoding:?}: {gave:?}");
+            assert!(frames.len() >= parts, "{encoding:?}: {} frames", frames.len());
+
+            // A stream whose frames are all there (a fast upstream): as many of them at a turn
+            // as make up a part.
+            let frame = Bytes::copy_from_slice(&text[..INLINE_LIMIT / 4]);
+            let mut response = Response::new(crate::body::pieces(vec![frame; 40]));
+            let headers = response.headers_mut();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+            let (frames, gave) = turns(encoding, response);
+            assert_eq!(
+                decode(encoding, &frames.concat()),
+                text[..INLINE_LIMIT / 4].repeat(40),
+                "{encoding:?}"
+            );
+            assert_eq!(gave.len(), 40 / 4 - 1, "{encoding:?}: {gave:?}");
+        }
+    }
+
+    /// The turn ends for all the thread's other work, not only for the tasks already waiting: its
+    /// sockets and timers are looked at before the next part. A task that yields as `yield_now`
+    /// does stands for them here — it runs again only once the runtime has looked. It comes round
+    /// for every part; were the body to wake itself instead, the runtime would run it 61 times
+    /// between two looks, and the whole of this body before the other task came round once.
+    #[tokio::test]
+    async fn between_two_parts_the_thread_looks_at_its_sockets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let parts = 32;
+        let text: Vec<u8> = (0..parts * INLINE_LIMIT)
+            .map(|i| b'a' + (i % 23) as u8 + (i / 7 % 3) as u8)
+            .collect();
+        let mut response = Response::new(crate::body::full(text.clone()));
+        let headers = response.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(text.len()));
+        let config = Encode {
+            formats: vec![Encoding::Gzip],
+            ..Encode::default()
+        };
+        let response = config.apply(Some(Encoding::Gzip), false, response).await;
+        let rounds = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = rounds.clone();
+        let other = tokio::spawn(async move {
+            loop {
+                tokio::task::yield_now().await;
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        // In a task of its own, as a connection has it.
+        let sent = tokio::spawn(async move { response.into_body().collect().await.map(|all| all.to_bytes()) });
+        let sent = sent.await.unwrap().unwrap();
+        other.abort();
+        assert_eq!(decode(Encoding::Gzip, &sent), text);
+        let rounds = rounds.load(Ordering::Relaxed);
+        assert!(
+            rounds >= parts - 2,
+            "the other task came round {rounds} times for {parts} parts"
+        );
     }
 
     #[tokio::test]

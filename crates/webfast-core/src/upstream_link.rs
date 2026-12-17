@@ -4,10 +4,11 @@
 //! - **over TLS** (`https://` upstreams, `transport http { tls… }`): with `2` among the versions
 //!   (the default is `1.1 2`) every handshake offers HTTP/2 and HTTP/1.1, and the upstream
 //!   chooses; with `1.1` alone only HTTP/1.1 is offered. An HTTP/1.1 connection is kept for the
-//!   next request when its response has been read to the end; an HTTP/2 connection is one per
-//!   upstream address, shared by its requests.
+//!   next request when its response has been read to the end; an HTTP/2 connection is shared by
+//!   the requests to its upstream address, and joined by another when it carries all the
+//!   upstream takes on one (`H2_STREAMS`).
 //! - **`h2c`** (`h2c://` upstreams, `versions h2c`): HTTP/2 without TLS, from the first byte (no
-//!   upgrade from HTTP/1.1), one connection per address.
+//!   upgrade from HTTP/1.1), shared in the same way.
 //! - **`3`**: HTTP/3 over QUIC, one connection per address, and nothing else: there is no fall
 //!   back to a version over TCP.
 //!
@@ -41,7 +42,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -55,6 +56,28 @@ const MAX_HEAD: u32 = 512 * 1024;
 /// this often, and given up when it does not answer in time.
 const H2_PING: Duration = Duration::from_secs(30);
 const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// HTTP/2: how much of one response the upstream may send before it is read here, and how much
+/// of all the responses of a connection together. A response is read as fast as its client takes
+/// it, so one read slowly stays at `H2_STREAM_WINDOW` in memory — and counts against the
+/// connection for that long. With the connection's window near the streams' (hyper's default is
+/// 5 MiB to their 2), three responses that nobody reads leave no room for any other on the
+/// connection: every request to the address waits for those three clients. The connection's
+/// window is Go's here, which is what Caddy has: 512 responses held at their limit would fill it,
+/// and a connection carries `H2_STREAMS` at the most.
+const H2_STREAM_WINDOW: u32 = 2 << 20;
+const H2_CONNECTION_WINDOW: u32 = 1 << 30;
+
+/// HTTP/2: how many requests a connection carries at once, at the most; fewer when the upstream
+/// takes fewer (its SETTINGS_MAX_CONCURRENT_STREAMS). The next request goes on another connection,
+/// as Go's transport has it for Caddy; the bound of our own (Go has none) is what the server gives
+/// its clients, and keeps the responses of a connection, each at its window, well within the
+/// connection's.
+const H2_STREAMS: u32 = 250;
+
+/// What an upstream is taken to allow before any of its settings have been seen: Go's assumption,
+/// and hyper's.
+const H2_STREAMS_UNSEEN: u32 = 100;
 
 /// QUIC: a connection is kept open by a packet this often (a response may take longer to come
 /// than the idle timeout), and is lost when nothing comes from the upstream for `QUIC_IDLE`.
@@ -288,12 +311,18 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// way: the link's own, and one for every request until its response's body is dropped.
 struct Usage {
     last: AtomicU64,
+    /// HTTP/2: the requests it carries, each from the moment it is given its place (`InUse`).
+    streams: AtomicU32,
+    /// HTTP/2: a response has come on it, and so the upstream's settings before it.
+    settled: AtomicBool,
 }
 
 impl Usage {
     fn new() -> Arc<Usage> {
         Arc::new(Usage {
             last: AtomicU64::new(now_ms()),
+            streams: AtomicU32::new(0),
+            settled: AtomicBool::new(false),
         })
     }
 
@@ -303,11 +332,29 @@ impl Usage {
 }
 
 /// A request under way on a shared connection.
-pub struct InUse(Arc<Usage>);
+pub struct InUse {
+    usage: Arc<Usage>,
+    /// It has one of the places of an HTTP/2 connection (`Usage::streams`).
+    place: bool,
+}
+
+impl InUse {
+    /// One more request on an HTTP/2 connection: counted from here until this is dropped.
+    fn place(usage: &Arc<Usage>) -> InUse {
+        usage.streams.fetch_add(1, Ordering::Relaxed);
+        InUse {
+            usage: usage.clone(),
+            place: true,
+        }
+    }
+}
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        self.0.touch();
+        if self.place {
+            self.usage.streams.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.usage.touch();
     }
 }
 
@@ -352,6 +399,40 @@ struct Shared2 {
     usage: Arc<Usage>,
 }
 
+/// An HTTP/2 connection as its link keeps it.
+struct Kept2 {
+    shared: Shared2,
+    takes: Arc<Takes>,
+}
+
+/// What an HTTP/2 connection takes, between the link and the connection's task.
+struct Takes {
+    /// How many requests it carries at once, at the most: what the upstream's settings say
+    /// (the connection's task reads them), `H2_STREAMS` when they say more.
+    most: AtomicU32,
+    /// Asks the connection's task to read the settings now, and is answered when it has
+    /// (`Link::answered2`). hyper runs that task when a request is given to the connection, not
+    /// when the settings come: the first request leaves with them unseen.
+    asked: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Kept2 {
+    /// Whether another request may go on it.
+    fn has_room(&self) -> bool {
+        has_room(
+            self.shared.usage.streams.load(Ordering::Relaxed),
+            self.takes.most.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Whether a connection that carries `streams` requests, and takes `most`, has room for another.
+/// An upstream that takes none for now (a limit of 0, which it will raise) is waited for on the
+/// connection there is: another connection would be told the same, and so would the one after.
+fn has_room(streams: u32, most: u32) -> bool {
+    most == 0 || streams < most
+}
+
 type Sender3 = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
 /// The HTTP/3 connection the requests to an address share.
@@ -366,7 +447,11 @@ struct Shared3 {
 #[derive(Default)]
 pub struct Link {
     idle: Arc<Mutex<Vec<Idle1>>>,
-    http2: Mutex<Option<Shared2>>,
+    /// The HTTP/2 connections, the oldest first: one, until it carries all it may.
+    http2: Mutex<Vec<Kept2>>,
+    /// How many requests the address took on a connection when its settings were last seen; 0
+    /// before any. A new connection is taken to allow as many until its own settings come.
+    streams2: Arc<AtomicU32>,
     http3: Mutex<Option<Shared3>>,
     /// A connection the requests would share is made by one of them at a time; the others wait
     /// for it and use it.
@@ -401,14 +486,15 @@ impl Link {
         link
     }
 
-    /// Whether a connection is kept here still; those that have closed, or have waited past
+    /// Whether a connection is kept here still, or carries a response and comes back after it
+    /// (`Kept` holds the place it comes back to); those that have closed, or have waited past
     /// `keepalive`, are dropped on the way.
     fn keeps(&self, keepalive: Option<Duration>) -> bool {
         let now = now_ms();
         let fresh = |since: u64| keepalive.is_some_and(|keep| now.saturating_sub(since) < keep.as_millis() as u64);
         let mut idle = locked(&self.idle);
         idle.retain(|entry| !entry.sender.is_closed() && fresh(entry.since));
-        !idle.is_empty() || self.shared2().is_some() || self.shared3().is_some()
+        !idle.is_empty() || Arc::strong_count(&self.idle) > 1 || !self.open2().is_empty() || self.shared3().is_some()
     }
 
     /// A kept HTTP/1.1 connection that is ready for a request; those that have closed, or have
@@ -430,22 +516,42 @@ impl Link {
         None
     }
 
-    fn shared2(&self) -> Option<Shared2> {
-        let mut slot = locked(&self.http2);
-        if slot.as_ref().is_some_and(|shared| shared.sender.is_closed()) {
-            *slot = None;
+    /// The HTTP/2 connections that are open; those that have closed are dropped on the way.
+    fn open2(&self) -> MutexGuard<'_, Vec<Kept2>> {
+        let mut kept = locked(&self.http2);
+        kept.retain(|kept| !kept.shared.sender.is_closed());
+        kept
+    }
+
+    /// An HTTP/2 connection for one more request, and the request's place on it: the oldest that
+    /// has room, so that the others fall idle and close when fewer are needed. The place is taken
+    /// under the lock: two requests do not take the same last one.
+    fn shared2(&self) -> Option<(Shared2, InUse)> {
+        let kept = self.open2();
+        let kept = kept.iter().find(|kept| kept.has_room())?;
+        Some((kept.shared.clone(), InUse::place(&kept.shared.usage)))
+    }
+
+    /// The first response has come on `shared`, and the upstream's settings before it: the
+    /// connection's task reads what they allow, and the response waits for that — the requests
+    /// that come after it find the connection as it is, however soon they come.
+    async fn answered2(&self, shared: &Shared2) {
+        if shared.usage.settled.swap(true, Ordering::Relaxed) {
+            return;
         }
-        slot.clone()
+        let (read, done) = tokio::sync::oneshot::channel();
+        let asked = locked(&self.http2)
+            .iter()
+            .find(|kept| Arc::ptr_eq(&kept.shared.usage, &shared.usage))
+            .is_some_and(|kept| kept.takes.asked.send(read).is_ok());
+        // A task that has ended lets go of the question, and of who waits for it.
+        if asked {
+            let _ = done.await;
+        }
     }
 
     fn forget2(&self, shared: &Shared2) {
-        let mut slot = locked(&self.http2);
-        if slot
-            .as_ref()
-            .is_some_and(|kept| Arc::ptr_eq(&kept.usage, &shared.usage))
-        {
-            *slot = None;
-        }
+        locked(&self.http2).retain(|kept| !Arc::ptr_eq(&kept.shared.usage, &shared.usage));
     }
 
     fn shared3(&self) -> Option<Shared3> {
@@ -511,14 +617,26 @@ enum Next {
     Again(Outgoing),
 }
 
-/// `out` on the shared HTTP/2 connection `shared`, which the link forgets when it turns out to
-/// be closed or closing.
-async fn try2(link: &Link, shared: Shared2, scheme: Scheme, server: &Server, out: Outgoing, tries: &mut Tries) -> Next {
+/// `out` on the shared HTTP/2 connection `shared`, at its place there (`place`); the link forgets
+/// the connection when it turns out to be closed or closing.
+async fn try2(
+    link: &Link,
+    (shared, place): (Shared2, InUse),
+    scheme: Scheme,
+    server: &Server,
+    out: Outgoing,
+    tries: &mut Tries,
+) -> Next {
     // A request without a body can be sent again after the connection took it and refused it,
     // as Go's transport does it for Caddy (one with a body has given it away).
     let again = out.body.is_end_stream().then(|| out.again());
-    match send2(shared.clone(), scheme, server, out).await {
-        Sent::Answered(response) => Next::Done(Ok(response)),
+    match send2(shared.sender.clone(), place, scheme, server, out).await {
+        Sent::Answered(response) => {
+            if !shared.usage.settled.load(Ordering::Relaxed) {
+                link.answered2(&shared).await;
+            }
+            Next::Done(Ok(response))
+        }
         Sent::Failed(failed) => Next::Done(Err(failed)),
         Sent::Unsent(back) => {
             link.forget2(&shared);
@@ -565,10 +683,16 @@ fn refused3(error: &h3::error::StreamError) -> bool {
     )
 }
 
-/// A new connection over TCP.
+/// A connection over TCP for a request: a new one, or a place on a shared one.
 enum Made {
     Http1(http1::SendRequest<Body>),
-    Http2(Shared2),
+    Http2((Shared2, InUse)),
+}
+
+/// A new connection over TCP.
+enum Dialed {
+    Http1(http1::SendRequest<Body>),
+    Http2(Kept2),
 }
 
 /// QUIC for the upstreams of one proxy.
@@ -701,17 +825,15 @@ impl Links {
     ) -> Result<Response<Incoming>, Failed> {
         let To { server, link, .. } = to;
         let scheme = if tls { Scheme::HTTPS } else { Scheme::HTTP };
-        let home = match self.keepalive {
-            Some(_) => Arc::downgrade(&link.idle),
-            None => Weak::new(),
-        };
+        // Where a connection over HTTP/1.1 is kept after its response: nowhere without `keepalive`.
+        let home = self.keepalive.map(|_| link.idle.clone());
         // A connection — one kept from before, or the shared one another request has just made —
         // may have closed, or be closing: the request then comes back unsent, or (without a
         // body) refused, and goes to the next connection, or to a new one.
         let mut tries = Tries::default();
         loop {
-            if http2 && let Some(shared) = link.shared2() {
-                match try2(link, shared, scheme.clone(), server, out, &mut tries).await {
+            if http2 && let Some(place) = link.shared2() {
+                match try2(link, place, scheme.clone(), server, out, &mut tries).await {
                     Next::Done(done) => return done,
                     Next::Again(back) => out = back,
                 }
@@ -732,7 +854,7 @@ impl Links {
                     Sent::Unsent(back) if tries.another() => out = back,
                     Sent::Unsent(_) => return Err(Tries::spent()),
                 },
-                Made::Http2(shared) => match try2(link, shared, scheme.clone(), server, out, &mut tries).await {
+                Made::Http2(place) => match try2(link, place, scheme.clone(), server, out, &mut tries).await {
                     Next::Done(done) => return done,
                     Next::Again(back) => out = back,
                 },
@@ -740,8 +862,9 @@ impl Links {
         }
     }
 
-    /// A new connection over TCP for a request, or the shared one another request made while
-    /// this one waited.
+    /// A new connection over TCP for a request, or a place on the shared one another request
+    /// made while this one waited. With the shared connections full, the requests past them make
+    /// the next one by one, each new one taking those that waited for it.
     async fn connect(&self, to: To<'_>, tls: bool, http2: bool) -> Result<Made, Failed> {
         let link = to.link;
         let sharing = http2 && self.keepalive.is_some();
@@ -749,8 +872,8 @@ impl Links {
         let _turn = if sharing && !ours(link) {
             let seen = link.failures.load(Ordering::Relaxed);
             let turn = link.dialing.lock().await;
-            if let Some(shared) = link.shared2() {
-                return Ok(Made::Http2(shared));
+            if let Some(place) = link.shared2() {
+                return Ok(Made::Http2(place));
             }
             if link.failures.load(Ordering::Relaxed) != seen {
                 return Err(Failed::connect(
@@ -762,32 +885,38 @@ impl Links {
         } else {
             None
         };
-        let made = self.dial(to, tls, http2).await;
-        match &made {
-            Err(_) => {
+        match self.dial(to, tls, http2).await {
+            Err(failed) => {
                 link.failures.fetch_add(1, Ordering::Relaxed);
+                Err(failed)
             }
-            Ok(Made::Http1(_)) => link.http1.store(true, Ordering::Relaxed),
-            Ok(Made::Http2(shared)) => {
+            Ok(Dialed::Http1(sender)) => {
+                link.http1.store(true, Ordering::Relaxed);
+                Ok(Made::Http1(sender))
+            }
+            Ok(Dialed::Http2(kept)) => {
                 link.http1.store(false, Ordering::Relaxed);
+                // This request's place on it is taken before the others see the connection.
+                let place = (kept.shared.clone(), InUse::place(&kept.shared.usage));
                 if sharing {
-                    *locked(&link.http2) = Some(shared.clone());
+                    locked(&link.http2).push(kept);
                 }
+                Ok(Made::Http2(place))
             }
         }
-        made
     }
 
-    async fn dial(&self, to: To<'_>, tls: bool, http2: bool) -> Result<Made, Failed> {
+    async fn dial(&self, to: To<'_>, tls: bool, http2: bool) -> Result<Dialed, Failed> {
         let tcp = match tokio::time::timeout(self.dial_timeout, TcpStream::connect(to.server.addr)).await {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(error)) => return Err(Failed::connect(error)),
             Err(_) => return Err(Failed::connect("connection timed out")),
         };
         let _ = tcp.set_nodelay(true);
+        let streams = &to.link.streams2;
         if !tls {
             // h2c: HTTP/2 from the first byte.
-            return self.handshake2(TokioIo::new(tcp)).await.map(Made::Http2);
+            return self.handshake2(TokioIo::new(tcp), streams).await.map(Dialed::Http2);
         }
         let Some(settings) = &self.tls else {
             return Err(Failed::connect("this proxy has no TLS"));
@@ -798,7 +927,7 @@ impl Links {
             .await
             .map_err(|error| Failed::connect(format_args!("TLS: {error}")))?;
         if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
-            return self.handshake2(TokioIo::new(stream)).await.map(Made::Http2);
+            return self.handshake2(TokioIo::new(stream), streams).await.map(Dialed::Http2);
         }
         let (sender, connection) = http1::handshake::<_, Body>(TokioIo::new(stream))
             .await
@@ -806,30 +935,70 @@ impl Links {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        Ok(Made::Http1(sender))
+        Ok(Dialed::Http1(sender))
     }
 
-    async fn handshake2<T>(&self, io: T) -> Result<Shared2, Failed>
+    /// `streams`: how many requests the address took on a connection when its settings were last
+    /// seen (`Link::streams2`), which this connection's settings are written to in their turn.
+    async fn handshake2<T>(&self, io: T, streams: &Arc<AtomicU32>) -> Result<Kept2, Failed>
     where
         T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
+        // Until its own settings come the connection is taken to allow what the last one did, so
+        // that requests side by side do not all go on a connection that takes a few of them.
+        let assumed = match streams.load(Ordering::Relaxed) {
+            0 => H2_STREAMS_UNSEEN,
+            seen => seen,
+        };
         let mut builder = http2::Builder::new(TokioExecutor::new());
         builder
             .timer(TokioTimer::new())
             .keep_alive_interval(H2_PING)
             .keep_alive_timeout(H2_PING_TIMEOUT)
+            .initial_stream_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            .initial_max_send_streams(assumed as usize)
             .max_header_list_size(MAX_HEAD);
         let (sender, connection) = builder.handshake::<_, Body>(io).await.map_err(Failed::connect)?;
         let usage = Usage::new();
         let idle = idle(Arc::downgrade(&usage), self.keepalive);
+        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        let takes = Arc::new(Takes {
+            most: AtomicU32::new(assumed),
+            asked,
+        });
+        let (told, seen) = (takes.clone(), streams.clone());
         tokio::spawn(async move {
+            let mut connection = std::pin::pin!(connection);
+            // What the upstream takes is in its settings (hyper has what it was told to assume
+            // until the first of them), which may change: read each time this task runs — when a
+            // request is given to the connection, and when its first response asks.
+            let running = std::future::poll_fn(|cx| {
+                let polled = connection.as_mut().poll(cx);
+                let asking = asks.poll_recv(cx);
+                let now = connection.current_max_send_streams().min(H2_STREAMS as usize) as u32;
+                if told.most.load(Ordering::Relaxed) != now {
+                    told.most.store(now, Ordering::Relaxed);
+                    // A connection that takes none for now says nothing of the next one.
+                    if now > 0 {
+                        seen.store(now, Ordering::Relaxed);
+                    }
+                }
+                if let Poll::Ready(Some(read)) = asking {
+                    let _ = read.send(());
+                }
+                polled
+            });
             // Dropped when idle for too long: with no request under way it closes at once.
             tokio::select! {
-                _ = connection => {}
+                _ = running => {}
                 () = idle => {}
             }
         });
-        Ok(Shared2 { sender, usage })
+        Ok(Kept2 {
+            shared: Shared2 { sender, usage },
+            takes,
+        })
     }
 
     async fn over_quic(&self, to: To<'_>, mut out: Outgoing) -> Result<Response<Incoming>, Failed> {
@@ -916,7 +1085,13 @@ impl Links {
                 stream: recv,
                 reading: Reading::Data,
                 _upload: upload,
-                _held: (shared.sender, InUse(shared.usage)),
+                _held: (
+                    shared.sender,
+                    InUse {
+                        usage: shared.usage,
+                        place: false,
+                    },
+                ),
             };
             return Ok(Response::from_parts(parts, Incoming::Http3(Box::new(body))));
         }
@@ -992,7 +1167,7 @@ impl Links {
     }
 }
 
-async fn send1(mut sender: http1::SendRequest<Body>, home: Weak<Mutex<Vec<Idle1>>>, out: Outgoing) -> Sent {
+async fn send1(mut sender: http1::SendRequest<Body>, home: Option<Arc<Mutex<Vec<Idle1>>>>, out: Outgoing) -> Sent {
     match sender.try_send_request(out.http1()).await {
         Ok(response) => Sent::Answered(response.map(|body| {
             Incoming::Kept(Kept {
@@ -1009,10 +1184,14 @@ async fn send1(mut sender: http1::SendRequest<Body>, home: Weak<Mutex<Vec<Idle1>
     }
 }
 
-async fn send2(shared: Shared2, scheme: Scheme, server: &Server, out: Outgoing) -> Sent {
-    let Shared2 { mut sender, usage } = shared;
-    usage.touch();
-    let in_use = InUse(usage);
+async fn send2(
+    mut sender: http2::SendRequest<Body>,
+    in_use: InUse,
+    scheme: Scheme,
+    server: &Server,
+    out: Outgoing,
+) -> Sent {
+    in_use.usage.touch();
     match sender.try_send_request(out.http2(scheme, server)).await {
         Ok(response) => Sent::Answered(response.map(|body| Incoming::Http2 {
             body,
@@ -1126,7 +1305,10 @@ pub struct Kept {
     /// The connection: back to the link when the response has been read to its end, closed
     /// otherwise.
     sender: Option<http1::SendRequest<Body>>,
-    home: Weak<Mutex<Vec<Idle1>>>,
+    /// Where it is kept then (`None`: nowhere). Held for the length of the response: the link of
+    /// a name is not let go of while a connection of its carries one (`Link::keeps`) — the next
+    /// name seen would otherwise have it dropped, and the connection closed for nothing.
+    home: Option<Arc<Mutex<Vec<Idle1>>>>,
     ended: bool,
 }
 
@@ -1138,14 +1320,14 @@ impl Drop for Kept {
         if !(self.ended || self.body.is_end_stream()) || sender.is_closed() {
             return;
         }
-        let home = std::mem::take(&mut self.home);
+        let Some(home) = self.home.take() else {
+            return;
+        };
         let keep = move |sender: http1::SendRequest<Body>| {
-            if let Some(home) = home.upgrade() {
-                locked(&home).push(Idle1 {
-                    sender,
-                    since: now_ms(),
-                });
-            }
+            locked(&home).push(Idle1 {
+                sender,
+                since: now_ms(),
+            });
         };
         if sender.is_ready() {
             keep(sender);
@@ -1210,6 +1392,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_connection_has_room_below_what_it_takes() {
+        assert!(has_room(0, 2) && has_room(1, 2));
+        assert!(!has_room(2, 2) && !has_room(3, 2));
+        assert!(has_room(249, H2_STREAMS) && !has_room(250, H2_STREAMS));
+        // None for now: the requests wait there, and no connection is made for each of them.
+        assert!(has_room(0, 0) && has_room(1000, 0));
+    }
+
+    #[test]
+    fn a_place_on_a_connection_is_held_until_the_request_is_let_go() {
+        let usage = Usage::new();
+        let (first, second) = (InUse::place(&usage), InUse::place(&usage));
+        assert_eq!(usage.streams.load(Ordering::Relaxed), 2);
+        drop(first);
+        assert_eq!(usage.streams.load(Ordering::Relaxed), 1);
+        // HTTP/3 keeps the connection in use and counts nothing.
+        let third = InUse {
+            usage: usage.clone(),
+            place: false,
+        };
+        assert_eq!(usage.streams.load(Ordering::Relaxed), 1);
+        drop((second, third));
+        assert_eq!(usage.streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn the_versions_as_caddy_reads_them() {
         assert_eq!(Versions::parse(["1.1", "2"]).unwrap(), Versions::default());
         assert_eq!(Versions::parse(["h2c", "2"]).unwrap(), Versions::H2C);
@@ -1272,6 +1480,14 @@ mod tests {
         drop(first);
         link.named("c.test", keep);
         assert_eq!(locked(&link.names).len(), 1);
+        // Not while a connection of its carries a response, or is on its way back from one (what
+        // `Kept` holds until the connection is kept again): it would be closed for nothing.
+        let carrying = link.named("c.test", keep).idle.clone();
+        link.named("d.test", keep);
+        assert!(locked(&link.names).contains_key("c.test"));
+        drop(carrying);
+        link.named("e.test", keep);
+        assert!(!locked(&link.names).contains_key("c.test"));
         // No more than `NAMES` are remembered: one past them gets a link of its own each time.
         let held: Vec<Arc<Link>> = (0..NAMES).map(|i| link.named(&format!("{i}.test"), keep)).collect();
         assert_eq!(locked(&link.names).len(), NAMES);

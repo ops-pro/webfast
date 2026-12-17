@@ -44,8 +44,12 @@ measured in one sitting, in alternating order.
   handshake; `TCP_NODELAY` inherited from the listening socket (Linux).
 - **Compression off the request threads**: an on-the-fly body over 64 KiB is compressed on the
   blocking pool, so a worker does not spend milliseconds of Brotli while other requests wait;
-  bodies of known length up to 1 MiB are compressed whole and sent with `Content-Length`, streams
-  frame by frame. A compressor's state is many times the body it is for (deflate's tables run to
+  bodies of known length up to 1 MiB are compressed whole and sent with `Content-Length`. Larger
+  ones and streams are compressed where they are sent, 64 KiB at a turn: between two parts the
+  thread runs what else is ready and looks at its sockets (`yield_now`'s way — a task that only
+  wakes itself is run 61 times before the runtime looks). A 16 MiB script through `encode gzip`
+  takes 75 ms of the thread in 256 parts, and its other connections wait for one. A
+  compressor's state is many times the body it is for (deflate's tables run to
   hundreds of KB, zstd's workspace to megabytes), so each thread keeps one gzip state and one zstd
   context and resets them between bodies instead of making them per response; Brotli's encoder
   cannot be reset and gets a window and size hint fitted to the body instead.
@@ -139,8 +143,14 @@ thousand requests/s, the page rewritten every 100 ms, every asset once): all 1.3
 A 229 KB script whose new version changes 31 of its 3000 lines, in Chromium 152 with the old
 version stored as a dictionary (2026-10-17): the response came as `dcz`, 170 bytes of body (470
 transferred), and the page read the new version whole. Without a dictionary it takes 4.9 KB as
-zstd at level 19, 6.0 KB as Brotli 11, 15.7 KB as gzip 9. A delta is worked out once per file and
-dictionary on the blocking pool and kept.
+zstd at level 19, 6.0 KB as Brotli 11, 15.7 KB as gzip 9.
+
+A delta is worked out once per file and dictionary, by a thread of its own, and kept; the
+requests before it is ready get the usual answer. What it costs (2026-12-13, a release build, one
+core): 1 MiB of script against another 1 MiB 0.96 s, at level 19; 6 MiB against 6 MiB 2.9 s, at
+level 15; 8 MiB that do not compress 0.75 s, once — the pair is remembered as not worth a delta.
+Each request that asked meanwhile was answered in 2–4 ms with the file, eight at once for one
+pair made one delta, and on a site that sets no `Use-As-Dictionary` nothing is worked out.
 
 ## Large files from disk
 

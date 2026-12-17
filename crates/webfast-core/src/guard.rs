@@ -10,6 +10,16 @@
 //!   finish); a graceful close that does not end within `grace` is cut.
 //! - **Stall**: a response the client stops taking (the socket accepts nothing, a slow reader)
 //!   for `stall` cuts the connection. A slow but moving download resets the clock with every write.
+//! - **Stall on an HTTP/2 stream** (`StreamTasks`): a client that gives a stream no window takes
+//!   nothing of its response while the socket stays free, so the socket's clock never starts. The
+//!   stream's own task is dropped when it has waited `stall` with a frame of the response in
+//!   hand and no byte of the response gone out: the stream is reset and what its response held
+//!   (a request to an upstream) is let go. The connection and its other streams go on.
+//! - **Requests taken back** (`Asked`): an HTTP/2 client may reset a stream as soon as it has
+//!   asked, for the price of a frame, with the request already on its way to an upstream and the
+//!   stream free for the next. A connection that took back half of its requests, 250 at the
+//!   least, each within a second of the asking and with no response made yet, is closed: Envoy's
+//!   measure of a premature reset, and its numbers. One that goes on all the same is cut.
 //! - **Stalled request body** (`StalledBody`): a request body the client stops sending for `stall`
 //!   (a slow POST to a proxied path would otherwise hold this connection and an upstream one for
 //!   as long as the client likes) fails, and the proxy answers 408.
@@ -25,12 +35,13 @@ use bytes::Bytes;
 use http::Version;
 use http_body::{Frame, SizeHint};
 use rustc_hash::FxHashMap;
+use std::cell::Cell;
 use std::future::Future;
 use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io::IoSlice;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -297,6 +308,37 @@ pub struct Activity {
     /// The connection is to end with nothing more written (a 444 of the request filter): every
     /// write fails from here on.
     cut: AtomicBool,
+    /// Requests that have ended, and how many of its requests the client took back early
+    /// (`Asked`); those counted anew once the connection closes for them.
+    ended: AtomicU32,
+    taken_back: AtomicU32,
+    /// `OPEN`, `CLOSING` or `CUT`: what the requests taken back have come to.
+    spent: AtomicU8,
+}
+
+/// A request is taken back early when its stream is reset within this of the asking, with no
+/// response made for it yet (Envoy: `premature_reset_min_stream_lifetime_seconds`).
+const EARLY: Duration = Duration::from_secs(1);
+
+/// The least a connection has asked before the requests it took back are weighed against the
+/// rest: half of this many taken back close it whatever else it asked (Envoy:
+/// `premature_reset_total_stream_count`).
+const WEIGHED_FROM: u32 = 500;
+
+/// How many more a connection may take back while it closes, before it is cut. A graceful close
+/// refuses a stream only once the client has answered its PING, and what a client had sent
+/// before the GOAWAY reached it is not held against it.
+const WHILE_CLOSING: u32 = 250;
+
+const OPEN: u8 = 0;
+const CLOSING: u8 = 1;
+const CUT: u8 = 2;
+
+/// Whether `taken_back` requests are too many of the `ended` ones: half of them, and of
+/// `WEIGHED_FROM` at the least. Envoy's rule: 250 among the first 500 requests of a connection,
+/// half of all of them later.
+fn mostly_taken_back(taken_back: u32, ended: u32) -> bool {
+    taken_back.saturating_mul(2) >= ended.max(WEIGHED_FROM)
 }
 
 impl Activity {
@@ -311,6 +353,9 @@ impl Activity {
             blocked: AtomicU64::new(0),
             quiet: Notify::new(),
             cut: AtomicBool::new(false),
+            ended: AtomicU32::new(0),
+            taken_back: AtomicU32::new(0),
+            spent: AtomicU8::new(OPEN),
         })
     }
 
@@ -331,13 +376,45 @@ impl Activity {
     /// A request (on `version`) begins; it ends when the returned value is dropped (with its
     /// response body).
     pub fn begin(self: &Arc<Self>, version: Version) -> InFlight {
+        self.begin_at(version).0
+    }
+
+    /// The same, with the moment: milliseconds after the connection's start.
+    fn begin_at(self: &Arc<Self>, version: Version) -> (InFlight, u64) {
         self.active.fetch_add(1, Ordering::AcqRel);
         if !self.seen_request.load(Ordering::Relaxed) {
             self.h1.store(version <= Version::HTTP_11, Ordering::Relaxed);
             self.seen_request.store(true, Ordering::Release);
         }
-        self.last.store(self.now_ms(), Ordering::Release);
-        InFlight(self.clone())
+        let now = self.now_ms();
+        self.last.store(now, Ordering::Release);
+        (InFlight(self.clone()), now)
+    }
+
+    /// A request was dropped `after` its asking with no response made for it: on an HTTP/2
+    /// stream, its client reset it. It has not ended yet (`ended` counts it next).
+    fn taken_back(&self, after: Duration) {
+        if after >= EARLY {
+            return;
+        }
+        let taken_back = self.taken_back.fetch_add(1, Ordering::Relaxed) + 1;
+        let ended = self.ended.load(Ordering::Relaxed).saturating_add(1);
+        let (from, to) = match self.spent.load(Ordering::Acquire) {
+            OPEN if mostly_taken_back(taken_back, ended) => (OPEN, CLOSING),
+            CLOSING if taken_back >= WHILE_CLOSING => (CLOSING, CUT),
+            _ => return,
+        };
+        if self
+            .spent
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            // Counted anew from the close.
+            self.taken_back.store(0, Ordering::Relaxed);
+            // The driver waits on this for the end of the last request, and looks at `spent` when
+            // it wakes.
+            self.quiet.notify_waiters();
+        }
     }
 
     fn write_waits(&self) {
@@ -404,12 +481,64 @@ pub enum Due {
 /// A request in progress; its end when dropped.
 pub struct InFlight(Arc<Activity>);
 
+impl InFlight {
+    /// The connection the request came on.
+    pub fn connection(&self) -> &Activity {
+        &self.0
+    }
+}
+
 impl Drop for InFlight {
     fn drop(&mut self) {
         let activity = &self.0;
+        activity.ended.fetch_add(1, Ordering::Relaxed);
         activity.last.store(activity.now_ms(), Ordering::Release);
         if activity.active.fetch_sub(1, Ordering::AcqRel) == 1 {
             activity.quiet.notify_waiters();
+        }
+    }
+}
+
+/// A request from the asking to its response's head, in progress meanwhile. Dropped before the
+/// head on an HTTP/2 stream, the request was taken back: its client reset the stream and hyper
+/// dropped the stream's task. That costs the client a frame and frees the stream for its next
+/// request, while what this one had started (a request to an upstream) is the server's to undo;
+/// so it is counted against the connection when it comes within a second of the asking
+/// (`Activity::taken_back`). HTTP/1.1 has no such thing: there a request dropped is its
+/// connection closing.
+pub struct Asked {
+    /// `None` once answered.
+    flight: Option<InFlight>,
+    /// Milliseconds after the connection's start.
+    at: u64,
+    on_stream: bool,
+}
+
+impl Asked {
+    /// A request (on `version`) begins.
+    pub fn new(activity: &Arc<Activity>, version: Version) -> Asked {
+        let (flight, at) = activity.begin_at(version);
+        Asked {
+            flight: Some(flight),
+            at,
+            on_stream: version == Version::HTTP_2,
+        }
+    }
+
+    /// The response's head is made: the request was not taken back. It stays in progress until
+    /// what is returned is dropped, with the response's body.
+    pub fn answered(mut self) -> InFlight {
+        self.flight.take().expect("taken here only")
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(flight) = &self.flight
+            && self.on_stream
+        {
+            let activity = &flight.0;
+            activity.taken_back(Duration::from_millis(activity.now_ms().saturating_sub(self.at)));
         }
     }
 }
@@ -454,6 +583,254 @@ impl http_body::Body for Tracked {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+thread_local! {
+    /// What the response body of the stream whose task is running came to when it was last polled,
+    /// for `Unsent` to read when the task has run.
+    static LAST_POLL: Cell<BodyPoll> = const { Cell::new(BodyPoll::Nothing) };
+    /// From the same body to the same reader, once a response: where it notes its bytes going out.
+    static NOTED: Cell<Option<Arc<Taken>>> = const { Cell::new(None) };
+}
+
+/// When bytes of a response last went out to its client. Written where the connection writes
+/// (hyper takes the bytes of a frame as it writes them), read by the stream's task.
+struct Taken {
+    since: tokio::time::Instant,
+    /// Milliseconds after `since`, plus one; 0: none yet.
+    last: AtomicU64,
+}
+
+impl Taken {
+    fn new() -> Taken {
+        Taken {
+            since: tokio::time::Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) {
+        self.last
+            .store(self.since.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> Option<tokio::time::Instant> {
+        match self.last.load(Ordering::Relaxed) {
+            0 => None,
+            after => Some(self.since + Duration::from_millis(after - 1)),
+        }
+    }
+}
+
+/// The bytes of a response's frame as hyper takes them for the socket: on an HTTP/2 stream whose
+/// response is more than this frame, each take is noted for the stream's task.
+pub struct Sent {
+    bytes: Bytes,
+    taken: Option<Arc<Taken>>,
+}
+
+impl Sent {
+    pub fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+impl bytes::Buf for Sent {
+    fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn advance(&mut self, count: usize) {
+        bytes::Buf::advance(&mut self.bytes, count);
+        if let Some(taken) = &self.taken {
+            taken.now();
+        }
+    }
+
+    // `Bytes`' own: a part of the same buffer, nothing copied.
+    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
+        if let Some(taken) = &self.taken {
+            taken.now();
+        }
+        self.bytes.copy_to_bytes(len)
+    }
+}
+
+/// A response body as hyper gets it: the request's `Tracked`, its frames given as `Sent`. On an
+/// HTTP/2 stream (`on_stream`) it is polled in the stream's task and nowhere else, and tells that
+/// task (`StreamTasks`) what each poll came to. From the first frame that is not the last it also
+/// notes when bytes of the response go out: a response of one frame has ended for its task as
+/// soon as the stream takes a byte of it, and needs no such note.
+pub struct Outgoing {
+    inner: Tracked,
+    on_stream: bool,
+    taken: Option<Arc<Taken>>,
+}
+
+impl Outgoing {
+    pub fn new(inner: Tracked, on_stream: bool) -> Outgoing {
+        Outgoing {
+            inner,
+            on_stream,
+            taken: None,
+        }
+    }
+}
+
+impl http_body::Body for Outgoing {
+    type Data = Sent;
+    type Error = BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Sent>, BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if self.on_stream {
+            let gave = matches!(&polled, Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(|data| !data.is_empty()));
+            LAST_POLL.set(match &polled {
+                _ if gave => BodyPoll::Gave,
+                Poll::Pending => BodyPoll::Waits,
+                Poll::Ready(_) => BodyPoll::Nothing,
+            });
+            if gave && self.taken.is_none() && !self.inner.is_end_stream() {
+                let taken = Arc::new(Taken::new());
+                NOTED.set(Some(taken.clone()));
+                self.taken = Some(taken);
+            }
+        }
+        let taken = &self.taken;
+        polled.map(|frame| {
+            frame.map(|frame| {
+                frame.map(|frame| {
+                    frame.map_data(|bytes| Sent {
+                        bytes,
+                        taken: taken.clone(),
+                    })
+                })
+            })
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BodyPoll {
+    /// Not polled, or nothing that hyper waits for the client with (the end, trailers).
+    Nothing,
+    /// A frame of data: hyper keeps it until the stream may send, which is the client's to allow.
+    Gave,
+    /// No frame yet: the task waits for the response, not for the client.
+    Waits,
+}
+
+/// Runs the tasks of a listener's HTTP/2 streams (hyper starts one per request, here), each under
+/// the `stall` limit: a task that has waited that long with a frame of its response in hand,
+/// and with no byte of the response gone out meanwhile, is dropped. hyper polls a response for its
+/// next frame only when the stream has room for the last one, so no error of the body's could end
+/// such a stream, and nothing else of ours runs in its task. Dropped, the task resets its stream
+/// (h2: the handles of a stream that is not closed are gone) and lets go of the response: the
+/// request to the upstream, its place among the connection's requests in progress, its log line.
+///
+/// The measure is the stream's own bytes, as the socket's is for HTTP/1.1. On a connection that
+/// sends for many streams at once each gets a frame in its turn (h2 goes round them), so a stream
+/// is slower than the connection by their number.
+///
+/// What the limit does not see: the last frame of a response, once hyper has handed it to h2 with
+/// the stream open for a byte of it. The task has ended then, and what is not sent waits in h2
+/// for as long as the connection lives (`idle` and `grace`, with nothing else in progress); a
+/// response in one frame, as a file from memory is, holds nothing of its own there.
+#[derive(Clone)]
+pub struct StreamTasks {
+    stall: Duration,
+}
+
+impl StreamTasks {
+    pub fn new(limits: &Limits) -> StreamTasks {
+        StreamTasks { stall: limits.stall }
+    }
+}
+
+impl<T> hyper::rt::Executor<T> for StreamTasks
+where
+    T: Future + Send + 'static,
+{
+    fn execute(&self, task: T) {
+        let stall = self.stall;
+        tokio::spawn(async move {
+            let mut task = std::pin::pin!(task);
+            let mut unsent = Unsent::default();
+            std::future::poll_fn(|cx| unsent.poll(task.as_mut(), stall, cx)).await;
+        });
+    }
+}
+
+/// What a stream's task holds that its client does not take, and for how long.
+#[derive(Default)]
+struct Unsent {
+    /// Since when the task has waited with a frame of its response in hand.
+    since: Option<tokio::time::Instant>,
+    /// Where the response notes its bytes going out, once it has said so.
+    taken: Option<Arc<Taken>>,
+    /// Made at the first such wait and left as it is while the response moves: set again only
+    /// when it fires before the wait under way is `stall` long. A download that moves costs a
+    /// look at the clock each time its task runs, and no timer.
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Unsent {
+    /// Runs `task` once. Ready when it has ended, and when it is to be dropped: it has waited
+    /// `stall` for its client.
+    fn poll<T: Future>(&mut self, task: Pin<&mut T>, stall: Duration, cx: &mut Context<'_>) -> Poll<()> {
+        LAST_POLL.set(BodyPoll::Nothing);
+        let ended = task.poll(cx).is_ready();
+        // Taken whatever came of the run: nothing of one stream's is left on the thread for the
+        // task of another.
+        if let Some(taken) = NOTED.take() {
+            self.taken = Some(taken);
+        }
+        if ended {
+            return Poll::Ready(());
+        }
+        match LAST_POLL.get() {
+            BodyPoll::Gave => self.since = Some(tokio::time::Instant::now()),
+            BodyPoll::Waits => self.since = None,
+            // Woken for something else (the stream has no room yet, the timer): as it was.
+            BodyPoll::Nothing => {}
+        }
+        let Some(since) = self.since else {
+            return Poll::Pending;
+        };
+        // The wait ends `stall` after the frame was given or the last byte went out, whichever
+        // came later.
+        let taken = &self.taken;
+        let due = || {
+            taken
+                .as_ref()
+                .and_then(|taken| taken.last())
+                .map_or(since, |last| last.max(since))
+                + stall
+        };
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due())));
+        while timer.as_mut().poll(cx).is_ready() {
+            let due = due();
+            if tokio::time::Instant::now() >= due {
+                return Poll::Ready(());
+            }
+            timer.as_mut().reset(due);
+        }
+        Poll::Pending
     }
 }
 
@@ -786,6 +1163,17 @@ pub async fn drive<C: Future>(
             while quiet.as_mut().poll(cx).is_ready() {
                 quiet.set(activity.quiet_notified());
             }
+            // Most of what it asked it took back at once: no more is taken from it (GOAWAY) and
+            // what is in progress has `grace`. One that goes on all the same is cut.
+            match activity.spent.load(Ordering::Acquire) {
+                CUT => return Poll::Ready(()),
+                CLOSING if closing.is_none() => {
+                    closing = Some(Instant::now());
+                    graceful(connection.as_mut());
+                    continue;
+                }
+                _ => {}
+            }
             let due = match closing {
                 // A tunnel on one of its streams outlives the close, as one that took its whole
                 // connection does: nothing is cut while it is open but a write that stalls.
@@ -823,6 +1211,80 @@ pub async fn drive<C: Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_taken_back_are_weighed_as_envoy_weighs_premature_resets() {
+        // Among the first 500 requests: 250 taken back, whatever the rest.
+        assert!(!mostly_taken_back(249, 249));
+        assert!(!mostly_taken_back(249, 499));
+        assert!(mostly_taken_back(250, 250));
+        assert!(mostly_taken_back(250, 500));
+        // Later: half of all of them.
+        assert!(!mostly_taken_back(250, 501));
+        assert!(!mostly_taken_back(4999, 10_000));
+        assert!(mostly_taken_back(5000, 10_000));
+        assert!(mostly_taken_back(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn a_request_is_taken_back_when_dropped_early_and_unanswered_on_a_stream() {
+        let activity = Activity::new();
+        let taken_back = || activity.taken_back.load(Ordering::Relaxed);
+        // Answered: not taken back, and in progress until its response ends.
+        let flight = Asked::new(&activity, Version::HTTP_2).answered();
+        assert!(!activity.is_quiet());
+        drop(flight);
+        assert!(activity.is_quiet());
+        assert_eq!(taken_back(), 0);
+        // On HTTP/1.1 a request dropped is its connection closing.
+        drop(Asked::new(&activity, Version::HTTP_11));
+        assert_eq!(taken_back(), 0);
+        // Dropped at once on a stream: taken back, and no longer in progress.
+        drop(Asked::new(&activity, Version::HTTP_2));
+        assert_eq!(taken_back(), 1);
+        assert!(activity.is_quiet());
+        assert_eq!(activity.ended.load(Ordering::Relaxed), 3);
+        // Dropped a second after the asking: a client that waited and gave up.
+        activity.taken_back(EARLY);
+        assert_eq!(taken_back(), 1);
+        activity.taken_back(EARLY - Duration::from_millis(1));
+        assert_eq!(taken_back(), 2);
+    }
+
+    #[test]
+    fn a_connection_closes_for_the_requests_it_takes_back_and_is_cut_when_it_goes_on() {
+        let activity = Activity::new();
+        let spent = || activity.spent.load(Ordering::Acquire);
+        for _ in 0..249 {
+            drop(Asked::new(&activity, Version::HTTP_2));
+        }
+        assert_eq!(spent(), OPEN);
+        drop(Asked::new(&activity, Version::HTTP_2));
+        assert_eq!(spent(), CLOSING);
+        // 250 more while it closes: what was on its way is let be, one that goes on is cut.
+        for _ in 0..249 {
+            drop(Asked::new(&activity, Version::HTTP_2));
+        }
+        assert_eq!(spent(), CLOSING);
+        drop(Asked::new(&activity, Version::HTTP_2));
+        assert_eq!(spent(), CUT);
+
+        // Requests that are answered weigh against those taken back: a third of 900 is not half.
+        let activity = Activity::new();
+        for _ in 0..300 {
+            drop(Asked::new(&activity, Version::HTTP_2).answered());
+            drop(Asked::new(&activity, Version::HTTP_2).answered());
+            drop(Asked::new(&activity, Version::HTTP_2));
+        }
+        assert_eq!(activity.spent.load(Ordering::Acquire), OPEN);
+        // Half is: 300 more taken back, of 1200.
+        for _ in 0..299 {
+            drop(Asked::new(&activity, Version::HTTP_2));
+        }
+        assert_eq!(activity.spent.load(Ordering::Acquire), OPEN);
+        drop(Asked::new(&activity, Version::HTTP_2));
+        assert_eq!(activity.spent.load(Ordering::Acquire), CLOSING);
+    }
 
     #[test]
     fn admission_counts_per_address_and_overall() {

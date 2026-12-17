@@ -89,6 +89,14 @@ struct Authority {
 
 type Shown = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
+/// Authority Information Access naming `responder` as where to ask about a certificate:
+/// { id-ad-ocsp, a URI }.
+fn access(responder: &str) -> rcgen::CustomExtension {
+    let method = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+    let described = ocsp::tlv(0x30, &[&method, &ocsp::tlv(0x86, &[responder.as_bytes()])]);
+    rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], ocsp::tlv(0x30, &[&described]))
+}
+
 impl Authority {
     fn new(name: &str) -> Authority {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -115,13 +123,7 @@ impl Authority {
         let mut params = CertificateParams::new(vec!["client.test".to_string()]).unwrap();
         params.serial_number = Some(SerialNumber::from(serial));
         if let Some(responder) = responder {
-            // Authority Information Access: { id-ad-ocsp, a URI }.
-            let method = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
-            let described = ocsp::tlv(0x30, &[&method, &ocsp::tlv(0x86, &[responder.as_bytes()])]);
-            params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(
-                &[1, 3, 6, 1, 5, 5, 7, 1, 1],
-                ocsp::tlv(0x30, &[&described]),
-            ));
+            params.custom_extensions.push(access(responder));
         }
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         (
@@ -892,9 +894,174 @@ async fn check_chain_asks_about_the_certificates_between_too() {
             .contains("revoked")
     );
 
-    // A certificate whose issuer is not at hand cannot be asked about.
+    // A certificate that does not lead to the pool (the one between is not shown) is asked
+    // about nowhere.
     let refused = port.policy(with).status(&leaf).await.unwrap_err();
-    assert!(refused.contains("its issuer"), "{refused}");
+    assert!(refused.contains("does not lead to the trust pool"), "{refused}");
+    assert_eq!(asked.load(Ordering::SeqCst), 5);
+}
+
+/// The questions a responder has answers to, each with its answer.
+type Answers = Arc<Mutex<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+/// A responder that gives the answer `answers` has to a question, and 400 to any other.
+async fn answering_each(answers: Answers) -> (http::Uri, Arc<AtomicUsize>) {
+    let respond = move |question: &[u8]| {
+        let answers = answers.lock().unwrap();
+        match answers.iter().find(|(known, _)| known == question) {
+            Some((_, answer)) => (200, answer.clone()),
+            None => (400, Vec::new()),
+        }
+    };
+    responder(Arc::new(respond)).await
+}
+
+impl Authority {
+    /// What the certificate of an authority is made of when it says where to ask about it: the
+    /// list it names, and its responder.
+    fn asked_at(name: &str, serial: u64, list: &str, responder: &str) -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.distinguished_name.push(rcgen::DnType::CommonName, name);
+        params.serial_number = Some(SerialNumber::from(serial));
+        params.crl_distribution_points = vec![rcgen::CrlDistributionPoint {
+            uris: vec![list.to_string()],
+        }];
+        params.custom_extensions.push(access(responder));
+        params
+    }
+
+    /// An authority under this one, whose certificate says where to ask about it.
+    fn under_asked(&self, name: &str, serial: u64, list: &str, responder: &str) -> Authority {
+        let params = Authority::asked_at(name, serial, list, responder);
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        Authority {
+            pem: cert.pem(),
+            der: cert.der().clone(),
+            key: key.serialize_der(),
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    /// An authority of nobody's, which signs its own certificate.
+    fn alone_asked(name: &str, serial: u64, list: &str, responder: &str) -> Authority {
+        let params = Authority::asked_at(name, serial, list, responder);
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Authority {
+            pem: cert.pem(),
+            der: cert.der().clone(),
+            key: key.serialize_der(),
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    /// A certificate of this authority's with the name and the public key of `other`: what
+    /// anybody can write, the key being public.
+    fn posing_as(&self, other: &Authority, name: &str, list: &str, responder: &str) -> CertificateDer<'static> {
+        let params = Authority::asked_at(name, 2, list, responder);
+        let cert = params.signed_by(other.issuer.key(), &self.issuer).unwrap();
+        cert.der().clone()
+    }
+
+    /// A client's certificate that names both its list and its responder.
+    fn client_asked(&self, serial: u64, list: &str, responder: &str) -> Shown {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::new(vec!["client.test".to_string()]).unwrap();
+        params.serial_number = Some(SerialNumber::from(serial));
+        params.crl_distribution_points = vec![rcgen::CrlDistributionPoint {
+            uris: vec![list.to_string()],
+        }];
+        params.custom_extensions.push(access(responder));
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        (
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+    }
+}
+
+#[tokio::test]
+async fn what_a_client_shows_beside_its_certificate_is_no_part_of_the_chain() {
+    let root = Authority::new("root");
+    let port = Port::new(&root);
+    // The authorities' own: a list of each, and their responder.
+    let (of_root, of_middle) = (
+        Arc::new(Mutex::new((200, String::new()))),
+        Arc::new(Mutex::new((200, String::new()))),
+    );
+    let root_list = endpoint(of_root.clone()).await.to_string();
+    let middle_list = endpoint(of_middle.clone()).await.to_string();
+    let theirs = Answers::default();
+    let (their_responder, asked) = answering_each(theirs.clone()).await;
+    let their_responder = their_responder.to_string();
+    let middle = root.under_asked("middle", 40, &root_list, &their_responder);
+    let (leaf, key) = middle.client_asked(7, &middle_list, &their_responder);
+    *of_middle.lock().unwrap() = (200, middle.revoked(&[], 2099));
+    let about_leaf = ocsp::query(&leaf[0], &middle.der).unwrap().request;
+    let about_middle = ocsp::query(&middle.der, &root.der).unwrap().request;
+
+    // The client's own: an authority nobody trusts, with its list and its responder, and a
+    // certificate of that authority's with the name and the key of the one between. It says
+    // of both that they are good, to whoever asks.
+    let mine = Answers::default();
+    let (my_responder, asked_of_mine) = answering_each(mine.clone()).await;
+    let my_responder = my_responder.to_string();
+    let of_mine = Arc::new(Mutex::new((200, String::new())));
+    let my_list = endpoint(of_mine.clone()).await.to_string();
+    let stranger = Authority::alone_asked("stranger", 1, &my_list, &my_responder);
+    let posing = stranger.posing_as(&middle, "middle", &my_list, &my_responder);
+    *of_mine.lock().unwrap() = (200, stranger.revoked(&[], 2099));
+    *mine.lock().unwrap() = vec![
+        (
+            ocsp::query(&posing, &stranger.der).unwrap().request,
+            stranger.answers(&posing, GOOD, Some(FAR)),
+        ),
+        (
+            ocsp::query(&stranger.der, &stranger.der).unwrap().request,
+            stranger.answers(&stranger.der, GOOD, Some(FAR)),
+        ),
+    ];
+    // Shown before the authority's own certificate: who goes by what is shown comes upon the
+    // client's first.
+    let shown = vec![leaf[0].clone(), posing, stranger.der.clone(), middle.der.clone()];
+
+    let mut by_responder = asking(&port, &root, Vec::new());
+    by_responder.revocation.as_mut().unwrap().chain = true;
+    let mut by_lists = listing(&port, &root, true);
+    by_lists.revocation.as_mut().unwrap().chain = true;
+    // The authority between: taken back by the pool's, then good.
+    for taken_back in [true, false] {
+        let gone: &[u64] = if taken_back { &[40] } else { &[] };
+        *of_root.lock().unwrap() = (200, root.revoked(gone, 2099));
+        let status = if taken_back { REVOKED } else { GOOD };
+        *theirs.lock().unwrap() = vec![
+            (about_leaf.clone(), middle.answers(&leaf[0], GOOD, Some(FAR))),
+            (about_middle.clone(), root.answers(&middle.der, status, Some(FAR))),
+        ];
+        for with in [&by_responder, &by_lists] {
+            let policy = port.policy(with.clone());
+            // The handshake takes the certificate with whatever is shown beside it: the path
+            // to the pool goes through the authority's own certificate.
+            assert_eq!(
+                port.handshake(&policy, Some((shown.clone(), key.clone_key()))),
+                Ok(true)
+            );
+            let said = policy.status(&shown).await;
+            if taken_back {
+                assert!(said.unwrap_err().contains("revoked"));
+            } else {
+                assert_eq!(said, Ok(()));
+            }
+            // Nothing of the client's own was asked, and no place is kept for its list.
+            assert_eq!(asked_of_mine.load(Ordering::SeqCst), 0);
+            assert!(!policy.named.lock().unwrap().contains_key(&my_list));
+        }
+    }
+    // The authorities' responder was: about both certificates, each time.
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]

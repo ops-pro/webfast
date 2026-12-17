@@ -27,6 +27,7 @@ test. Paths below are relative to the crate (`src/` of the core unless said othe
 | `src/placeholder.rs`                             | placeholders, parsed once, filled in per request                                                    |
 | `src/static_files.rs`                            | `file_server`: index files, canonical slashes, precompressed siblings, conditional requests, ranges |
 | `src/files.rs`                                   | the site files in memory: ETags, LZ4, snapshots replaced on change                                  |
+| `src/deltas.rs`                                  | `dcz` deltas of the files to a client's dictionary: made in the background, once a pair, kept      |
 | `src/memo.rs`                                    | ready answers for the files                                                                         |
 | `src/ratelimit.rs`                               | `rate_limit` (cargo feature `rate-limit`): GCRA zones                                               |
 | `src/cache.rs`                                   | `cache` (cargo feature `proxy-cache`): proxied answers in memory, the worker that stores them       |
@@ -40,7 +41,7 @@ test. Paths below are relative to the crate (`src/` of the core unless said othe
 | `src/server.rs`                                  | listeners, connections, runtimes; one request on any protocol                                       |
 | `src/h3.rs`, `src/h3limit.rs`                    | HTTP/3 over QUIC, and its frame size limit                                                          |
 | `src/tls.rs`                                     | rustls: certificates from PEM files, re-read on change; tickets, 0-RTT                              |
-| `src/guard.rs`                                   | connection limits, idle, stall and grace timeouts                                                   |
+| `src/guard.rs`                                   | connection limits and timeouts (idle, stall, grace); HTTP/2: a stream's stall, requests taken back  |
 | `src/sockets.rs`                                 | socket options                                                                                      |
 | `src/accesslog.rs`, `src/date.rs`, `src/body.rs` | access logs, the shared `Date`, the body type                                                       |
 | `tests/serve.rs`                                 | end to end, against real HTTP/1.1, HTTP/2 and HTTP/3 clients                                        |
@@ -49,7 +50,7 @@ test. Paths below are relative to the crate (`src/` of the core unless said othe
 | `tests/upstream_tls.rs`                          | `reverse_proxy` to an upstream over TLS, HTTP/2, h2c and HTTP/3, with a CA made by the test         |
 | `tests/agents.rs`                                | a protected resource (RFC 9728, MCP) guarded by the JWT check; signed bots told from the rest       |
 | `tests/errors.rs`                                | `handle_errors` and `error`, as Caddy answers them                                                  |
-| `tests/dictionaries.rs`                          | compression dictionaries: `dcz` deltas to a file or to a replaced version                           |
+| `tests/dictionaries.rs`                          | compression dictionaries: `dcz` deltas to a file or a replaced version, made behind the requests   |
 | `tests/disk.rs`                                  | files over `WEB_MAX_FILE_IN_MEMORY`, streamed from disk                                             |
 | `tests/early_hints.rs`                           | `respond 103`: Early Hints over HTTP/3, the headers with the final response elsewhere               |
 | `webfast/tests/reload.rs`                        | reloading the configuration, in process and with SIGHUP to the binary                               |

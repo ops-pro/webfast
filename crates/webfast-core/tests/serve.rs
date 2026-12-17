@@ -444,7 +444,44 @@ async fn static_site_behaves_like_the_caddy_config() {
     let two = h.get("/en/contact", &[("range", "bytes=0-1,4-5")]).await;
     assert_eq!(two.status, 206);
     assert!(header(&two, "content-type").starts_with("multipart/byteranges; boundary="));
-    assert!(two.body.windows(2).any(|w| w == b"<!"));
+    // The parts as Go's multipart writer lays them out, and their length said beforehand — to a
+    // HEAD too, which gets the same headers and nothing else.
+    let boundary = header(&two, "content-type").rsplit_once("boundary=").unwrap().1;
+    let kind = "Content-Type: text/html; charset=utf-8";
+    let expected = format!(
+        "--{boundary}\r\nContent-Range: bytes 0-1/37\r\n{kind}\r\n\r\n<!\r\n\
+         --{boundary}\r\nContent-Range: bytes 4-5/37\r\n{kind}\r\n\r\nct\r\n--{boundary}--\r\n"
+    );
+    assert_eq!(std::str::from_utf8(&two.body).unwrap(), expected);
+    assert_eq!(header(&two, "content-length"), expected.len().to_string());
+    let asked = h
+        .request(Method::HEAD, "/en/contact", &[("range", "bytes=0-1,4-5")])
+        .await;
+    assert_eq!(asked.status, 206);
+    assert!(asked.body.is_empty());
+    assert!(header(&asked, "content-type").starts_with("multipart/byteranges; boundary="));
+    assert_eq!(header(&asked, "content-length"), expected.len().to_string());
+    let asked = h.request(Method::HEAD, "/en/contact", &[("range", "bytes=0-8")]).await;
+    assert_eq!(asked.status, 206);
+    assert_eq!(header(&asked, "content-length"), "9");
+    assert_eq!(header(&asked, "content-range"), "bytes 0-8/37");
+    // A file kept in LZ4 in ranges, one of them empty.
+    let parts = h.get("/en/", &[("range", "bytes=0-8,-0,-10")]).await;
+    assert_eq!(parts.status, 206);
+    let boundary = header(&parts, "content-type").rsplit_once("boundary=").unwrap().1;
+    let (whole, size) = (HOME.repeat(20), HOME.len() * 20);
+    let expected = format!(
+        "--{boundary}\r\nContent-Range: bytes 0-8/{size}\r\n{kind}\r\n\r\n{}\r\n\
+         --{boundary}\r\nContent-Range: bytes {size}-{}/{size}\r\n{kind}\r\n\r\n\r\n\
+         --{boundary}\r\nContent-Range: bytes {}-{}/{size}\r\n{kind}\r\n\r\n{}\r\n--{boundary}--\r\n",
+        &whole[..9],
+        size - 1,
+        size - 10,
+        size - 1,
+        &whole[size - 10..],
+    );
+    assert_eq!(std::str::from_utf8(&parts.body).unwrap(), expected);
+    assert_eq!(header(&parts, "content-length"), expected.len().to_string());
     let too_many = format!("bytes={}", (0..65).map(|_| "0-0").collect::<Vec<_>>().join(","));
     for range in ["bytes=0-1,1-2", "bytes=0-0,0-0", too_many.as_str()] {
         let got = h.get("/en/contact", &[("range", range)]).await;

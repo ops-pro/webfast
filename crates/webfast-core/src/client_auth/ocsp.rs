@@ -153,7 +153,7 @@ pub(super) fn verified(spki: &[u8], signed: &Signed<'_>, algorithms: WebPkiSuppo
 }
 
 /// Whether `candidate` is the certificate that issued `cert`: its name, and its signature.
-pub(super) fn issued_by(cert: &[u8], candidate: &[u8], algorithms: WebPkiSupportedAlgorithms) -> bool {
+fn issued_by(cert: &[u8], candidate: &[u8], algorithms: WebPkiSupportedAlgorithms) -> bool {
     let (Ok((_, parsed)), Ok((_, issuer))) = (X509Certificate::from_der(cert), X509Certificate::from_der(candidate))
     else {
         return false;

@@ -116,7 +116,9 @@ flowchart TD
 flowchart TD
     f(["file_server"]) --> find["the file in memory (or an index file);<br/>canonical trailing slash: 308"]
     find --> dict{"a compression dictionary offered<br/>(Available-Dictionary)?"}
-    dict -- yes --> dcz["the file as a dcz delta,<br/>worked out once"]
+    dict -- "yes, and the delta is made" --> dcz["the file as a dcz delta"]
+    dict -- "yes, not made yet" --> delta["queued for the deltas' thread;<br/>this answer: as without one"]
+    delta --> rank
     dict -- no --> rank["encodings the client takes,<br/>in precompressed's order"]
     rank --> sibling{".br / .zst / .gz sibling?"}
     sibling -- yes --> send
@@ -175,6 +177,10 @@ flowchart LR
         queue["queue of files asked for"] --> best["compressed at the highest level"]
         best --> store["kept within WEB_COMPRESSED_FILES_MEMORY<br/>(CLOCK eviction)"]
         store --> answers
+    end
+    subgraph deltas ["webfast-delta (compression dictionaries)"]
+        dq["queue of files and dictionaries<br/>asked for"] --> dmade["one delta at a time"]
+        dmade --> dstore["kept within 32 MiB<br/>(CLOCK eviction)"]
     end
     subgraph cache ["web-cache (proxy-cache)"]
         cq["answers to store,<br/>revalidations"] --> cstore["every encoding made;<br/>kept within WEB_PROXY_CACHE_MEMORY"]

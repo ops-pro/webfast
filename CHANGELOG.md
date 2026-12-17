@@ -2,6 +2,121 @@
 
 ## Unreleased
 
+Eight places where one client could take the server's processor, memory or upstreams from the
+others, found by measuring: a request no longer has the server work out a delta, copy a file or
+compress megabytes while the thread's other connections wait; responses nobody reads no longer
+stop an upstream connection for everybody, nor hold their own requests to it for good; a
+connection that takes its requests back as fast as it makes them is closed; and requests to an
+upstream over HTTP/2 no longer wait for a stream of its one connection
+(docs/operations.md, Limits). And those found by reading: with `revocation { … check chain }` a
+client could keep the authorities between its certificate and the pool from being asked about;
+and with `cache` any client could take a stored answer out, have the answer to its own request
+body given to everybody, hold memory the bound did not count and have the same answer
+compressed over and over — and after a reload the cache went on asking by the configuration
+that was replaced.
+
+Worth knowing:
+
+- Compression dictionaries: a `dcz` delta is made in the background — one thread at a lower
+  priority, one delta at a time, once per file and dictionary — and the requests that come before
+  it is ready get the file as anyone does. Before, each of them waited for a compression of its
+  own: about a second of a processor for a megabyte, as many at once as were asked for, and again
+  for every request when the result was too large to keep. A browser sees it after a deploy: the
+  first request for a file gets it whole, the ones a second later the delta.
+- Deltas are made only on a site whose configuration sets `Use-As-Dictionary` with `header`.
+  Before, every site answered an `Available-Dictionary` naming any of its files, whether or not
+  it had ever told a browser to keep one.
+- `file_server`: an answer of several ranges (`multipart/byteranges`) is sent from the file's own
+  bytes, where the file was copied for each such request (20 clients asking for two ranges of a
+  16 MiB file and reading nothing held 300 MiB; now nothing). A HEAD no longer takes the file's
+  bytes at all, so one for a file kept in LZ4 unpacks nothing.
+- `encode`: a body larger than is compressed whole (1 MiB), or of unknown length, is compressed
+  64 KiB at a turn, and between two the thread serves its other connections. A file of 16 MiB
+  kept them waiting for 76–110 ms, one of 6 MiB for 30 ms; now for one part, 0.3 ms of gzip.
+- `reverse_proxy` over HTTP/2: an upstream connection takes 1 GiB of responses not read yet
+  (hyper's 5 MiB before), a single response 2 MiB as before. Three responses whose clients read
+  slowly filled the 5 MiB, and every other request to that upstream waited for those clients.
+- `reverse_proxy` over HTTP/2: when an upstream's connection carries as many requests as the
+  upstream takes on one (its `SETTINGS_MAX_CONCURRENT_STREAMS`), the next ones go on another
+  connection, as in Caddy; before, they waited for a stream of the one connection. Eight
+  requests of a second each to an upstream that takes two a connection took 4 s, and take 1 s.
+  Of its own accord a connection carries 250 at the most, so the responses of a connection,
+  each at its 2 MiB, no longer come near the connection's 1 GiB. An upstream that counted on
+  one connection per proxy sees several under load; they close after `keepalive` without
+  requests. Until the settings of an upstream's first connection have come it is taken to allow
+  100, as Go's transport takes it: requests that all arrive at that moment share that
+  connection as before.
+- `reverse_proxy`: the fields a `Connection` header names are taken off by one lookup each. A
+  request of 80 fields with 1300 names in `Connection` cost 1.75 ms of a processor, now 0.17 ms.
+- HTTP/2: a stream whose client gives it no window is reset when nothing of its response has
+  gone out for `WEB_STALL_TIMEOUT` (30 s), and the request to the upstream it held is let go; the
+  connection and its other streams go on. Flow control lets a client take nothing of a response
+  while its socket takes all it is given, so the limit on the socket never saw it: 100 such
+  streams of one connection, each with its request to the upstream, were all open 7 s into limits
+  of half a second. The measure is the stream's own bytes. A client that takes less than a frame
+  of a stream in 30 s (hundreds of proxied downloads at once over a very slow link) loses
+  streams it kept before; `WEB_STALL_TIMEOUT` is the setting.
+- HTTP/2: a connection that takes back half of its requests, 250 at the least, is closed with
+  a GOAWAY, as an idle one is; its requests in progress have 10 s to end, and a client that goes
+  on all the same is cut after 250 more. A request is taken back when its stream is reset within
+  a second of the asking and before any response: the price of a frame for the client, while the
+  request is at the upstream already and the stream is free for the next, so the 250 streams of
+  a connection bounded nothing. 1500 such requests in a second over one connection all reached
+  the upstream; now 250 do (500 from a client that heeds no GOAWAY). The measure and the numbers
+  are Envoy's for premature resets. A client that gives up on fewer than half of its requests,
+  or later than a second after asking, is not touched; one that is closed opens the next
+  connection and loses nothing.
+- `client_auth` with `revocation`: a responder (`ocsp`) and the list a certificate names (`crl`
+  without lists) are asked about the certificates of the path to the trust pool, built again
+  after the handshake as rustls built it in it. Before, a certificate's issuer was looked for
+  among what the client had shown, by its name and its signature — and a certificate with an
+  authority's name and public key is anybody's to write. A client with a good certificate that
+  showed such a one before the authority's own had, with `check chain`, the written one asked
+  about in the authority's place, at the list and the responder it named itself: an authority
+  taken back by the one above it went unnoticed (also where the answer is `required`), the
+  server fetched addresses of the client's choosing, and the 64 places for the lists that
+  certificates name could be filled with them. Without `check chain` the answer about the
+  client's own certificate was the right one. A certificate that no longer leads to the pool
+  when it is asked about (the pool was read again since its handshake) is refused. One more
+  direct dependency, `rustls-webpki`, which rustls has in the build already.
+- `cache`: a POST, PUT, PATCH or DELETE takes the stored answer of its URI out when the upstream
+  has answered it 2xx or 3xx (RFC 9111 §4.4). Before, it went as the request arrived: requests
+  the upstream refused, or that never reached it, kept a page out of the cache for as long as
+  somebody sent them, and everybody else's requests paid the upstream's round trip.
+- `cache`: a GET that carries a body goes to the upstream each time, and its answer is not kept.
+  The body is no part of the key: where an application reads it, the answer to one client's
+  body was stored and given to everybody who asked for the URI. A request over HTTP/2 or HTTP/3
+  that has not ended and says nothing of a body is answered from what is stored as before
+  (most often only its end has yet to come), and what the upstream answers it is not kept.
+- `cache`: an answer that comes again with the content that is stored already keeps the bodies it
+  has. Before, each was compressed again at the highest levels (zstd 19, Brotli 11, gzip 9) and
+  an upstream that encodes was asked for its other encodings again — for every request with
+  `Cache-Control: no-cache` or a `max-age` the answer was older than, for every revalidation
+  the upstream answered in full, and for every miss of several side by side.
+- `cache`: `mode bypass_request`, the plugin's, now loads: the requests' Cache-Control is not
+  read, and a client cannot send its request past a stored answer. `mode strict` stays the
+  default.
+- `cache`: an entry counts the request it is asked again by (its headers as they were sent) in
+  `WEB_PROXY_CACHE_MEMORY`. Before, only the answer counted: a short one stood for some 700
+  bytes while its entry held up to 16 KiB more (the default `max_header_size`).
+- `cache`: after a reload what is stored is asked about again by the new configuration's
+  `reverse_proxy` to the same upstreams, and what came from upstreams that none names any more
+  is dropped. Before, a stored answer kept the `reverse_proxy` it came by — its settings, its
+  connections and its health checks, for as long as the answer was brought up to date, also to
+  an upstream taken out of the Caddyfile.
+- `reverse_proxy` with a `tls_server_name` of the request's own (`{host}`), over HTTP/1.1: a
+  name's connection that carries a response is kept after it also when another name was seen
+  for the first time meanwhile. Before, it was closed then, and the next request for the name
+  made a new connection, handshake and all.
+- A `reverse_proxy` in `handle_errors` has the names of its upstreams resolved, and its health
+  checks made. Before, a name there was never looked up, and the error went out as its bare
+  status where the upstream's page should have come.
+- For code written against webfast-core: the module `deltas` (`lookup`, `state`, `stored`);
+  `FileServer::dictionaries`; `FileStore::is_dictionary`; `body::pieces`; `guard::StreamTasks`,
+  `guard::Outgoing` and `guard::Sent` (what hyper is given for a response: its executor for
+  HTTP/2 streams, the body, a frame's bytes); `guard::Asked` (a request until its response's
+  head) and `InFlight::connection`; `cache::Settings` has `bypass_request`; `cache::stored_size`.
+
 An upstream that is down is answered for at once, and found again by one request. A
 `reverse_proxy` now marks a server after three connections in a row that cannot be made, without
 any setting, and a marked server — by this or by `fail_duration` — comes back when a single

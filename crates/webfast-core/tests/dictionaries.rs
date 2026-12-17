@@ -1,6 +1,8 @@
 //! Compression dictionaries (RFC 9842, `dcz`): a client that holds an earlier version of a file as
 //! a dictionary gets the new one as a delta to it — from the files on disk, or from a version a
-//! rescan replaced — and nothing changes for clients without one.
+//! rescan replaced — and nothing changes for clients without one. A delta is made in the
+//! background, once per file and dictionary, and only on a site that declares dictionaries: a
+//! request never waits for one, and asking costs the server nothing it has not already done.
 
 use bytes::Bytes;
 use http::{HeaderMap, Request, StatusCode};
@@ -106,6 +108,47 @@ fn caddyfile(root: &Path) -> String {
 
 const BROWSER: &str = "gzip, deflate, br, zstd, dcb, dcz";
 
+/// The answer that is a delta: the requests before it get the file as anyone does, and ask for it.
+async fn delta_of(port: u16, path: &str, headers: &[(&str, &str)]) -> Got {
+    let started = Instant::now();
+    loop {
+        let got = get(port, path, headers).await;
+        if got.header("content-encoding") == "dcz" {
+            return got;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "no delta of {path}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// What the server knows of the delta of `file` to `dictionary`, once it is no longer being made.
+async fn settled(file: &[u8], dictionary: &[u8]) -> webfast_core::deltas::State {
+    let started = Instant::now();
+    loop {
+        let state = webfast_core::deltas::state(&sha256(file), &sha256(dictionary));
+        if state != webfast_core::deltas::State::Pending {
+            return state;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the delta is still being made"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Bytes that do not compress.
+fn noise(len: usize, mut seed: u64) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as u8
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn a_new_version_goes_as_a_delta_to_the_old_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,9 +173,14 @@ async fn a_new_version_goes_as_a_delta_to_the_old_one() {
         ("sec-fetch-site", "same-origin"),
         ("sec-fetch-mode", "cors"),
     ];
-    let delta = get(port, "/assets/app-v2.js", &with_dictionary).await;
+    // Whoever asks first gets the file as anyone does, at once: the delta is made behind them.
+    let asked = get(port, "/assets/app-v2.js", &with_dictionary).await;
+    assert_eq!(asked.status, StatusCode::OK);
+    assert_eq!(asked.header("content-encoding"), "");
+    assert_eq!(asked.header("vary"), "Accept-Encoding");
+    assert_eq!(asked.body, v2);
+    let delta = delta_of(port, "/assets/app-v2.js", &with_dictionary).await;
     assert_eq!(delta.status, StatusCode::OK);
-    assert_eq!(delta.header("content-encoding"), "dcz");
     assert_eq!(delta.header("vary"), "Accept-Encoding, Available-Dictionary");
     assert_eq!(delta.header("content-type"), "text/javascript; charset=utf-8");
     assert_eq!(undo_dcz(&delta.body, &v1), v2);
@@ -210,13 +258,157 @@ async fn a_version_replaced_on_disk_still_serves_as_a_dictionary() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let offer = format!(":{}:", base64(&sha256(&v1)));
-    let delta = get(
+    let delta = delta_of(
         port,
         "/assets/app-main.js",
         &[("accept-encoding", BROWSER), ("available-dictionary", offer.as_str())],
     )
     .await;
-    assert_eq!(delta.header("content-encoding"), "dcz");
     assert_eq!(undo_dcz(&delta.body, &v1), v2);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A browser holds a file as a dictionary only when the site sent it with `Use-As-Dictionary`. On a
+/// site that sends none, a request naming one of its files as a dictionary is asking for a second
+/// of a processor for nothing: it gets the file, and nothing is worked out.
+#[tokio::test]
+async fn a_site_that_declares_no_dictionaries_makes_no_deltas() {
+    use webfast_core::deltas::{State, state};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    // Contents of this test's own: a delta is known by them, over all the sites of the process.
+    let (v1, v2) = (script(1500, 11), script(1500, 12));
+    std::fs::write(dir.path().join("assets/app-v1.js"), &v1).unwrap();
+    std::fs::write(dir.path().join("assets/app-v2.js"), &v2).unwrap();
+    let plain = format!(":0 {{\n\troot * {}\n\tfile_server\n}}\n", dir.path().display());
+    let file = webfast_core::caddyfile::parse_str(&plain, Path::new("Caddyfile")).unwrap();
+    let running = server::start(webfast_core::load_parsed(&file, 1 << 26).unwrap())
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    let offer = format!(":{}:", base64(&sha256(&v1)));
+    let with_dictionary = [
+        ("accept-encoding", BROWSER),
+        ("available-dictionary", offer.as_str()),
+        ("sec-fetch-site", "same-origin"),
+    ];
+    for _ in 0..10 {
+        let got = get(port, "/assets/app-v2.js", &with_dictionary).await;
+        assert_eq!(got.header("content-encoding"), "");
+        assert_eq!(got.body, v2);
+        assert_eq!(state(&sha256(&v2), &sha256(&v1)), State::Unknown);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+
+    // The same files on a site that does declare them, in a block of its own: a delta.
+    let nested = format!(
+        ":0 {{
+\troot * {}
+\thandle /assets/* {{
+\t\theader ?Use-As-Dictionary \"match=\\\"/assets/app-*.js\\\"\"
+\t\tfile_server
+\t}}
+}}
+",
+        dir.path().display()
+    );
+    let file = webfast_core::caddyfile::parse_str(&nested, Path::new("Caddyfile")).unwrap();
+    let running = server::start(webfast_core::load_parsed(&file, 1 << 26).unwrap())
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    let delta = delta_of(port, "/assets/app-v2.js", &with_dictionary).await;
+    assert_eq!(undo_dcz(&delta.body, &v1), v2);
+    assert_eq!(delta.header("use-as-dictionary"), "match=\"/assets/app-*.js\"");
+    assert!(matches!(state(&sha256(&v2), &sha256(&v1)), State::Kept(len) if len == delta.body.len()));
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// However many ask for a delta at once, none waits and each gets the file; a pair that gains
+/// nothing — here a file that does not compress — is worked out once and remembered, so asking for
+/// it again and again costs nothing more.
+#[tokio::test]
+async fn nobody_waits_for_a_delta_and_one_not_worth_making_is_made_once() {
+    use webfast_core::deltas::State;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let (v1, v2) = (script(1000, 21), script(1000, 22));
+    let unlike = noise(300_000, 0x9e37_79b9_7f4a_7c15);
+    std::fs::write(dir.path().join("assets/app-v1.js"), &v1).unwrap();
+    std::fs::write(dir.path().join("assets/app-v2.js"), &v2).unwrap();
+    std::fs::write(dir.path().join("assets/app-noise.js"), &unlike).unwrap();
+    let file = webfast_core::caddyfile::parse_str(&caddyfile(dir.path()), Path::new("Caddyfile")).unwrap();
+    let running = server::start(webfast_core::load_parsed(&file, 1 << 26).unwrap())
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    let offer = format!(":{}:", base64(&sha256(&v1)));
+    let with_dictionary = [("accept-encoding", BROWSER), ("available-dictionary", offer.as_str())];
+
+    // Sixteen at once for a delta nobody has made: the file for each of them.
+    let mut asking = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let offer = offer.clone();
+        asking.spawn(async move {
+            let headers = [("accept-encoding", BROWSER), ("available-dictionary", offer.as_str())];
+            get(port, "/assets/app-v2.js", &headers).await
+        });
+    }
+    while let Some(got) = asking.join_next().await {
+        let got = got.unwrap();
+        assert_eq!(got.header("content-encoding"), "");
+        assert_eq!(got.body, v2);
+    }
+    assert!(matches!(settled(&v2, &v1).await, State::Kept(_)));
+
+    // The file that does not compress: no delta, and that is remembered.
+    for round in 0..3 {
+        for _ in 0..5 {
+            let got = get(port, "/assets/app-noise.js", &with_dictionary).await;
+            assert_eq!(got.header("content-encoding"), "", "round {round}");
+            assert_eq!(got.body, unlike);
+        }
+        assert_eq!(settled(&unlike, &v1).await, State::Useless, "round {round}");
+    }
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A file the site hides is not handed out, and is no dictionary either: nothing is worked out
+/// against it, whoever knows its hash.
+#[tokio::test]
+async fn a_hidden_file_is_no_dictionary() {
+    use webfast_core::deltas::{State, state};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let (v1, v2) = (script(1200, 31), script(1200, 32));
+    std::fs::write(dir.path().join("assets/app-v1.js"), &v1).unwrap();
+    std::fs::write(dir.path().join("assets/app-v2.js"), &v2).unwrap();
+    let hiding = format!(
+        ":0 {{
+	root * {}
+	header /assets/* Use-As-Dictionary \"match=\\\"/assets/app-*.js\\\"\"
+	file_server {{
+		hide app-v1.js
+	}}
+}}
+",
+        dir.path().display()
+    );
+    let file = webfast_core::caddyfile::parse_str(&hiding, Path::new("Caddyfile")).unwrap();
+    let running = server::start(webfast_core::load_parsed(&file, 1 << 26).unwrap())
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    assert_eq!(get(port, "/assets/app-v1.js", &[]).await.status, StatusCode::NOT_FOUND);
+    let offer = format!(":{}:", base64(&sha256(&v1)));
+    let with_dictionary = [("accept-encoding", BROWSER), ("available-dictionary", offer.as_str())];
+    for _ in 0..10 {
+        let got = get(port, "/assets/app-v2.js", &with_dictionary).await;
+        assert_eq!(got.header("content-encoding"), "");
+        assert_eq!(got.body, v2);
+        assert_eq!(state(&sha256(&v2), &sha256(&v1)), State::Unknown);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     running.shutdown(Duration::from_secs(1)).await;
 }

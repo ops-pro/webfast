@@ -42,7 +42,7 @@ bot-auth = ["jwt"]
 # Client certificates (mutual TLS): `tls { client_auth { … } }` of a site, with trust pools and
 # revocation lists read again while the server runs (src/client_auth.rs); without the feature the
 # directive is an error of the configuration.
-client-auth = ["fetch", "dep:x509-parser"]
+client-auth = ["fetch", "dep:x509-parser", "dep:webpki"]
 # OpenAPI request validation at the edge (src/apifw), on when WEB_API_FIREWALL_CONFIG names its
 # file; without the feature none of its code or dependencies is built.
 api-firewall = ["fetch", "dep:jsonschema"]
@@ -115,6 +115,7 @@ x509-parser = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
+webpki = { workspace = true, optional = true }
 # The Mozilla roots, for TLS to the upstreams (src/upstream_tls.rs): the image has no CA store.
 webpki-roots.workspace = true
 zstd.workspace = true

@@ -17,6 +17,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug)]
 pub struct FileServer {
@@ -27,6 +28,10 @@ pub struct FileServer {
     pub hide: Vec<String>,
     pub pass_thru: bool,
     pub canonical_uris: bool,
+    /// The site sets `Use-As-Dictionary` somewhere: only then can a client hold one of its files
+    /// as a compression dictionary, and only then are deltas made (src/deltas.rs). Set once the
+    /// site's directives are all read (src/config.rs).
+    pub dictionaries: AtomicBool,
     /// `hide` as `hidden` compares it, worked out at the first request.
     hides: std::sync::OnceLock<Vec<Hide>>,
 }
@@ -40,6 +45,7 @@ impl Default for FileServer {
             hide: Vec::new(),
             pass_thru: false,
             canonical_uris: true,
+            dictionaries: AtomicBool::new(false),
             hides: std::sync::OnceLock::new(),
         }
     }
@@ -90,7 +96,7 @@ impl FileServer {
         let path = cleaned.as_deref().unwrap_or_else(|| ctx.path());
         let mut implicit_index = false;
         // The files as they are now: the same for every lookup of this request.
-        let mut files = store.files();
+        let files = store.files();
         let found = if !path.ends_with('/')
             && let Some(slot) = files.lookup(path)
         {
@@ -127,9 +133,9 @@ impl FileServer {
             }
             return ctx.fail(StatusCode::NOT_FOUND, None);
         };
-        // Kept past the snapshot: a delta is worked out across an await.
-        let entry = slot.entry.clone();
-        let siblings = slot.siblings();
+        // Read from the snapshot, which is held to the end: nothing of the file is counted for a
+        // request but the bytes it sends.
+        let entry = &slot.entry;
 
         if self.canonical_uris {
             // Only when the last path element was not rewritten (Caddy #4205: no redirect loops).
@@ -167,17 +173,18 @@ impl FileServer {
         }
 
         // Compression dictionaries (RFC 9842): the client holds an earlier version of this file, or
-        // another of the site's, and takes `dcz`: the file as a delta to it, worked out once.
+        // another of the site's, and takes `dcz`: the file as a delta to it, once that is made
+        // (src/deltas.rs, in the background: this request is answered as any other meanwhile). Only
+        // on a site that declares dictionaries: nobody holds one of another site's files as one.
         let mut delta = None;
-        if ctx.error.is_none()
+        if self.dictionaries.load(Ordering::Relaxed)
+            && ctx.error.is_none()
             && entry.sha256.is_some()
             && let Some(hash) = offered_dictionary(&ctx.req)
-            && let Some(dictionary) = store.dictionary(&hash)
-            && !self.hidden(&dictionary.key)
+            && store.is_dictionary(&hash, |key| !self.hidden(key))
+            && let Some(made) = crate::deltas::lookup(entry, &store, &hash)
         {
-            drop(files);
-            delta = self::delta(&entry, dictionary.bytes, hash).await;
-            files = store.files();
+            delta = Some((made, hash));
         }
 
         let mut response = Response::new(empty());
@@ -191,13 +198,13 @@ impl FileServer {
         let mut variant: Option<Arc<FileEntry>> = None;
         // Encodings the client prefers to the one it gets, which a variant could give it.
         let mut wanted = [None::<crate::encode::Encoding>; 3];
-        let mut chosen: &Arc<FileEntry> = &entry;
+        let mut chosen: &Arc<FileEntry> = entry;
         let mut chosen_encoding = None;
         // A file of a type not worth compressing and without a sibling (an image, mostly) is sent as
         // it is, whatever the client takes; a variant is only for a compressible file.
-        if entry.compressible || siblings.iter().any(Option::is_some) {
+        if entry.compressible || slot.has_siblings() {
             for encoding in ctx.accept_encoding().ranked(&self.precompressed) {
-                if let Some(sibling) = &siblings[encoding as usize] {
+                if let Some(sibling) = slot.sibling(encoding) {
                     chosen = sibling;
                     chosen_encoding = Some(encoding);
                     break;
@@ -205,7 +212,7 @@ impl FileServer {
                 if !entry.compressible {
                     continue;
                 }
-                match REPRESENTATIONS.lookup(&entry, encoding) {
+                match REPRESENTATIONS.lookup(entry, encoding) {
                     Lookup::Have(made) => {
                         variant = Some(made);
                         chosen_encoding = Some(encoding);
@@ -229,12 +236,13 @@ impl FileServer {
                 ctx.req.extensions.insert(crate::memo::Unkept);
             } else if ctx.req.method == Method::GET || ctx.req.method == Method::HEAD {
                 let encodings: Vec<_> = wanted.iter().flatten().copied().collect();
-                REPRESENTATIONS.wanted(&entry, &store, &encodings);
+                REPRESENTATIONS.wanted(entry, &store, &encodings);
             }
         }
         // The delta, when it is smaller than the best the client could get otherwise.
-        if let Some((delta, etag)) = delta
+        if let Some((delta, hash)) = delta
             && delta.len() < chosen.len()
+            && let Some(etag) = delta_etag(&entry.etag, &hash)
         {
             let content_type = entry.content_type.clone();
             drop(files);
@@ -330,21 +338,24 @@ impl FileServer {
             Some(Err(RangeError::Invalid)) => return serve_error(&mut ctx, response, "invalid range"),
         };
         // As Go: ranges that add up to more than the file are ignored. Also ignored (the whole file
-        // is sent instead): more than MAX_RANGES, or ranges that overlap — a multipart answer is
-        // built in memory, and one Range header could otherwise ask for 100 000 one-byte parts.
+        // is sent instead): more than MAX_RANGES, or ranges that overlap — one Range header could
+        // otherwise ask for 100 000 one-byte parts, or for the file many times over.
         if ranges.iter().map(|(_, len)| len).sum::<u64>() > total || !ranges_are_bounded(&ranges) {
             ranges.clear();
         }
-        // The bytes, only when they are sent or cut into ranges (a file kept in LZ4 is decompressed
-        // here; a HEAD needs only the headers).
-        let mut body = if method != Method::HEAD || !ranges.is_empty() {
-            chosen.body()
-        } else {
-            bytes::Bytes::new()
-        };
+        // The bytes, only when they are sent (a file kept in LZ4 is decompressed here): a HEAD
+        // needs the numbers alone, also of ranges.
+        let sending = method != Method::HEAD;
+        let mut body = if sending { chosen.body() } else { bytes::Bytes::new() };
+        // The length of what is sent of the file, when that is not all of it.
+        let mut sent: Option<u64> = None;
+        let mut multipart: Option<Multipart> = None;
         if ranges.len() == 1 {
             let (start, length) = ranges[0];
-            body = body.slice(start as usize..(start + length) as usize);
+            if sending {
+                body = body.slice(start as usize..(start + length) as usize);
+            }
+            sent = Some(length);
             status = StatusCode::PARTIAL_CONTENT;
             let value = content_range(start, length, total);
             response
@@ -358,37 +369,9 @@ impl FileServer {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let boundary = boundary();
-            // The whole answer in one buffer of its final size: the parts' bytes (at most the file:
-            // checked above) and, per part, its boundary line and headers (three numbers of at most
-            // 20 digits each in Content-Range).
-            let data: u64 = ranges.iter().map(|(_, len)| len).sum();
-            let per_part = "\r\n--\r\nContent-Range: bytes -/\r\n\r\n".len()
-                + boundary.len()
-                + 3 * 20
-                + part_type.as_ref().map_or(0, |t| "Content-Type: \r\n".len() + t.len());
-            let closing = "\r\n----\r\n".len() + boundary.len();
-            let mut multipart = Vec::with_capacity(data as usize + ranges.len() * per_part + closing);
-            for (i, (start, length)) in ranges.iter().enumerate() {
-                if i > 0 {
-                    multipart.extend_from_slice(b"\r\n");
-                }
-                multipart.extend_from_slice(b"--");
-                multipart.extend_from_slice(boundary.as_bytes());
-                multipart.extend_from_slice(b"\r\nContent-Range: ");
-                write_content_range(&mut multipart, *start, *length, total);
-                multipart.extend_from_slice(b"\r\n");
-                if let Some(part_type) = &part_type {
-                    multipart.extend_from_slice(b"Content-Type: ");
-                    multipart.extend_from_slice(part_type.as_bytes());
-                    multipart.extend_from_slice(b"\r\n");
-                }
-                multipart.extend_from_slice(b"\r\n");
-                multipart.extend_from_slice(&body[*start as usize..(*start + *length) as usize]);
-            }
-            multipart.extend_from_slice(b"\r\n--");
-            multipart.extend_from_slice(boundary.as_bytes());
-            multipart.extend_from_slice(b"--\r\n");
-            body = bytes::Bytes::from(multipart);
+            let made = Multipart::new(&ranges, total, &boundary, part_type.as_deref());
+            sent = Some(made.len());
+            multipart = Some(made);
             status = StatusCode::PARTIAL_CONTENT;
             let value = format!("multipart/byteranges; boundary={boundary}");
             response
@@ -399,14 +382,16 @@ impl FileServer {
             .headers_mut()
             .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         *response.status_mut() = status;
-        let length = if ranges.is_empty() {
-            length
-        } else {
-            crate::handler::header_number(body.len() as u64)
+        let length = match sent {
+            Some(sent) => crate::handler::header_number(sent),
+            None => length,
         };
         response.headers_mut().insert(CONTENT_LENGTH, length);
-        if method != Method::HEAD {
-            *response.body_mut() = full(body);
+        if sending {
+            *response.body_mut() = match multipart {
+                Some(made) => made.body(&ranges, &body),
+                None => full(body),
+            };
         }
         if status == StatusCode::OK && crate::memo::keeps(&ctx.req) {
             response.extensions_mut().insert(crate::memo::FromFile(chosen.clone()));
@@ -706,76 +691,11 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Deltas worked out, by file (its ETag) and dictionary: shared by every client that holds that
-/// dictionary — after a deploy, all those that had the version before.
-struct Deltas {
-    by: rustc_hash::FxHashMap<(String, [u8; 32]), bytes::Bytes>,
-    /// Oldest first, for making room.
-    order: std::collections::VecDeque<(String, [u8; 32])>,
-    bytes: usize,
-}
-
-/// What the deltas kept may take, over all sites.
-const DELTAS: usize = 32 << 20;
-
-static KEPT_DELTAS: std::sync::LazyLock<std::sync::Mutex<Deltas>> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(Deltas {
-        by: Default::default(),
-        order: Default::default(),
-        bytes: 0,
-    })
-});
-
-/// `entry` as a `dcz` delta to `dictionary` (whose hash is `hash`), with its ETag: from those kept,
-/// or worked out on the blocking pool (once per file and dictionary, whoever asks first waits).
-async fn delta(entry: &FileEntry, dictionary: bytes::Bytes, hash: [u8; 32]) -> Option<(bytes::Bytes, HeaderValue)> {
-    let file_etag = entry.etag.to_str().ok()?;
-    let short = crate::files::base64url(&hash[..6]);
-    let etag = HeaderValue::from_str(&format!("{}d{short}\"", file_etag.trim_end_matches('"'))).ok()?;
-    let key = (file_etag.to_string(), hash);
-    let kept = |deltas: &Deltas| deltas.by.get(&key).cloned();
-    if let Some(found) = kept(&KEPT_DELTAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) {
-        return Some((found, etag));
-    }
-    let content = entry.body();
-    let made = tokio::task::spawn_blocking(move || dcz(&content, &dictionary, &hash))
-        .await
-        .ok()??;
-    let mut deltas = KEPT_DELTAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if made.len() <= DELTAS / 8 && !deltas.by.contains_key(&key) {
-        deltas.bytes += made.len();
-        deltas.by.insert(key.clone(), made.clone());
-        deltas.order.push_back(key);
-        while deltas.bytes > DELTAS {
-            let Some(oldest) = deltas.order.pop_front() else { break };
-            if let Some(gone) = deltas.by.remove(&oldest) {
-                deltas.bytes -= gone.len();
-            }
-        }
-    }
-    Some((made, etag))
-}
-
-/// The `dcz` encoding (RFC 9842 §5): a Zstandard skippable frame holding the dictionary's SHA-256,
-/// then a Zstandard frame that uses the dictionary as a raw prefix, its window no larger than a
-/// client must decode: the greater of 8 MB and 1.25 times the dictionary, at most 128 MB.
-fn dcz(content: &[u8], dictionary: &[u8], hash: &[u8; 32]) -> Option<bytes::Bytes> {
-    use zstd::zstd_safe::{CCtx, CParameter};
-    let limit = (8u64 << 20).max(dictionary.len() as u64 * 5 / 4).min(128 << 20);
-    let window_log = 63 - limit.leading_zeros();
-    // Worked out once and kept: the strongest level for what a page loads, a little less beyond.
-    let level = if content.len() <= 1 << 20 { 19 } else { 15 };
-    let mut cctx = CCtx::create();
-    cctx.set_parameter(CParameter::CompressionLevel(level)).ok()?;
-    cctx.set_parameter(CParameter::WindowLog(window_log)).ok()?;
-    cctx.ref_prefix(dictionary).ok()?;
-    let mut frame = Vec::with_capacity(zstd::zstd_safe::compress_bound(content.len()));
-    cctx.compress2(&mut frame, content).ok()?;
-    let mut out = Vec::with_capacity(40 + frame.len());
-    out.extend_from_slice(&[0x5e, 0x2a, 0x4d, 0x18, 0x20, 0x00, 0x00, 0x00]);
-    out.extend_from_slice(hash);
-    out.extend_from_slice(&frame);
-    Some(bytes::Bytes::from(out))
+/// The ETag of a file's delta: the file's, `d`, and 8 characters of the dictionary's hash.
+fn delta_etag(file: &HeaderValue, dictionary: &[u8; 32]) -> Option<HeaderValue> {
+    let file = file.to_str().ok()?.trim_end_matches('"');
+    let short = crate::files::base64url(&dictionary[..6]);
+    HeaderValue::from_str(&format!("{file}d{short}\"")).ok()
 }
 
 /// A file as a `dcz` delta: its own ETag, `Vary` on the dictionary too, no ranges.
@@ -930,6 +850,79 @@ fn ranges_are_bounded(ranges: &[(u64, u64)]) -> bool {
     sorted.windows(2).all(|pair| pair[0].0 + pair[0].1 <= pair[1].0)
 }
 
+/// A `multipart/byteranges` answer (RFC 9110 §14.6), laid out as Go's multipart writer lays it
+/// out: before every range a boundary line, its Content-Range and the file's type, and after the
+/// last the closing line. Only those lines are made for a request. The ranges are sent from the
+/// file's own bytes, which every answer shares: built in a buffer of its own, an answer to
+/// `bytes=0-0,1-` was a copy of the whole file, kept for as long as its client took to read it
+/// — or did not read it.
+struct Multipart {
+    /// The lines before each range, one after another, then the closing line.
+    lines: Vec<u8>,
+    /// Where the lines before each range end in `lines`.
+    ends: Vec<usize>,
+    /// The bytes of the ranges together.
+    data: u64,
+}
+
+impl Multipart {
+    fn new(ranges: &[(u64, u64)], total: u64, boundary: &str, part_type: Option<&str>) -> Multipart {
+        // Per part: its boundary line and headers (three numbers of at most 20 digits each in
+        // Content-Range).
+        let per_part = "\r\n--\r\nContent-Range: bytes -/\r\n\r\n".len()
+            + boundary.len()
+            + 3 * 20
+            + part_type.map_or(0, |t| "Content-Type: \r\n".len() + t.len());
+        let closing = "\r\n----\r\n".len() + boundary.len();
+        let mut lines = Vec::with_capacity(ranges.len() * per_part + closing);
+        let mut ends = Vec::with_capacity(ranges.len());
+        for (i, (start, length)) in ranges.iter().enumerate() {
+            if i > 0 {
+                lines.extend_from_slice(b"\r\n");
+            }
+            lines.extend_from_slice(b"--");
+            lines.extend_from_slice(boundary.as_bytes());
+            lines.extend_from_slice(b"\r\nContent-Range: ");
+            write_content_range(&mut lines, *start, *length, total);
+            lines.extend_from_slice(b"\r\n");
+            if let Some(part_type) = part_type {
+                lines.extend_from_slice(b"Content-Type: ");
+                lines.extend_from_slice(part_type.as_bytes());
+                lines.extend_from_slice(b"\r\n");
+            }
+            lines.extend_from_slice(b"\r\n");
+            ends.push(lines.len());
+        }
+        lines.extend_from_slice(b"\r\n--");
+        lines.extend_from_slice(boundary.as_bytes());
+        lines.extend_from_slice(b"--\r\n");
+        Multipart {
+            lines,
+            ends,
+            data: ranges.iter().map(|(_, length)| length).sum(),
+        }
+    }
+
+    /// The length of the answer's body: what Content-Length says, for a HEAD too.
+    fn len(&self) -> u64 {
+        self.lines.len() as u64 + self.data
+    }
+
+    /// The body: the lines and the `ranges` of `file` by turns, nothing of the file copied.
+    fn body(self, ranges: &[(u64, u64)], file: &bytes::Bytes) -> Body {
+        let lines = bytes::Bytes::from(self.lines);
+        let mut pieces = Vec::with_capacity(2 * ranges.len() + 1);
+        let mut from = 0;
+        for ((start, length), end) in ranges.iter().zip(&self.ends) {
+            pieces.push(lines.slice(from..*end));
+            pieces.push(file.slice(*start as usize..(*start + *length) as usize));
+            from = *end;
+        }
+        pieces.push(lines.slice(from..));
+        crate::body::pieces(pieces)
+    }
+}
+
 fn content_range(start: u64, length: u64, total: u64) -> String {
     format!("bytes {start}-{}/{total}", (start + length).saturating_sub(1))
 }
@@ -994,6 +987,54 @@ mod tests {
         assert!(matches!(parse_ranges("bytes=5-1", 100), Err(RangeError::Invalid)));
         assert!(matches!(parse_ranges("bytes=x-1", 100), Err(RangeError::Invalid)));
         assert_eq!(content_range(0, 10, 100), "bytes 0-9/100");
+    }
+
+    #[tokio::test]
+    async fn a_multipart_answer_is_lines_of_its_own_between_the_file_s_bytes() {
+        use http_body_util::BodyExt;
+        let file = bytes::Bytes::from((0..=255u8).cycle().take(5000).collect::<Vec<u8>>());
+        let total = file.len() as u64;
+        // As a request for `bytes=0-0,1-9,-0,4990-` has them: an empty range among them.
+        let ranges = [(0, 1), (1, 9), (5000, 0), (4990, 10)];
+        for part_type in [Some("text/css; charset=utf-8"), None] {
+            let made = Multipart::new(&ranges, total, "BOUNDARY", part_type);
+            let length = made.len();
+            let mut body = made.body(&ranges, &file);
+            assert_eq!(http_body::Body::size_hint(&body).exact(), Some(length));
+            let mut frames = Vec::new();
+            while let Some(frame) = body.frame().await {
+                frames.push(frame.unwrap().into_data().unwrap());
+            }
+            // The layout, byte for byte.
+            let kind = part_type.map_or(String::new(), |t| format!("Content-Type: {t}\r\n"));
+            let mut expected = Vec::new();
+            for (i, (range, data)) in [
+                ("0-0", &file[..1]),
+                ("1-9", &file[1..10]),
+                ("5000-4999", &file[5000..]),
+                ("4990-4999", &file[4990..]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let lead = if i == 0 { "" } else { "\r\n" };
+                let head = format!("{lead}--BOUNDARY\r\nContent-Range: bytes {range}/5000\r\n{kind}\r\n");
+                expected.extend_from_slice(head.as_bytes());
+                expected.extend_from_slice(data);
+            }
+            expected.extend_from_slice(b"\r\n--BOUNDARY--\r\n");
+            assert_eq!(frames.concat(), expected);
+            assert_eq!(length, expected.len() as u64, "Content-Length, which a HEAD says too");
+            // The ranges are the file's own bytes: no frame is a copy of them.
+            let within = |frame: &bytes::Bytes| file.as_ptr_range().contains(&frame.as_ptr());
+            let shared: Vec<usize> = frames.iter().filter(|f| within(f)).map(bytes::Bytes::len).collect();
+            assert_eq!(shared, [1, 9, 10], "the empty range is no frame");
+            assert_eq!(
+                frames.len(),
+                3 + 5,
+                "the ranges, and the lines before each and after all"
+            );
+        }
     }
 
     #[test]

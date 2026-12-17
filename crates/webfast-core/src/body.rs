@@ -57,6 +57,48 @@ impl Body {
     }
 }
 
+/// Bytes known at once that are several pieces, sent one frame each with nothing joined: the
+/// ranges of a file, which every answer shares, between the lines of a multipart answer.
+pub fn pieces(pieces: Vec<Bytes>) -> Body {
+    let left = pieces.iter().map(|piece| piece.len() as u64).sum();
+    boxed(Pieces {
+        pieces: pieces.into_iter(),
+        left,
+    })
+}
+
+struct Pieces {
+    pieces: std::vec::IntoIter<Bytes>,
+    /// The bytes not sent yet.
+    left: u64,
+}
+
+impl http_body::Body for Pieces {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::convert::Infallible>>> {
+        let this = self.get_mut();
+        // An empty piece is no frame, as an empty body is none.
+        let piece = this.pieces.find(|piece| !piece.is_empty());
+        if let Some(piece) = &piece {
+            this.left -= piece.len() as u64;
+        }
+        Poll::Ready(piece.map(|piece| Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left)
+    }
+}
+
 /// Any body whose errors convert into `BoxError` (hyper's `Incoming`, encoders…).
 pub fn boxed<B>(body: B) -> Body
 where
@@ -113,6 +155,33 @@ mod tests {
         let stream = boxed(http_body_util::Full::new(Bytes::from_static(b"abc")));
         assert_eq!(stream.size_hint().exact(), Some(3));
         assert_eq!(&stream.collect().await.unwrap().to_bytes()[..], b"abc");
+    }
+
+    #[tokio::test]
+    async fn pieces_are_sent_one_frame_each_and_none_is_copied() {
+        let file = Bytes::from(vec![7u8; 4096]);
+        let mut body = pieces(vec![
+            Bytes::from_static(b"head"),
+            file.slice(10..20),
+            Bytes::new(),
+            file.slice(4000..),
+        ]);
+        assert_eq!(body.size_hint().exact(), Some(4 + 10 + 96));
+        assert!(!body.is_end_stream());
+        let mut frames = Vec::new();
+        while let Some(frame) = body.frame().await {
+            frames.push(frame.unwrap().into_data().unwrap());
+        }
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(frames.len(), 3, "an empty piece is no frame");
+        assert_eq!(&frames[0][..], b"head");
+        // The file's own bytes, not copies of them.
+        assert_eq!(frames[1].as_ptr(), file[10..].as_ptr());
+        assert_eq!(frames[2].as_ptr(), file[4000..].as_ptr());
+        assert_eq!((frames[1].len(), frames[2].len()), (10, 96));
+        assert!(pieces(Vec::new()).is_end_stream());
+        assert!(pieces(vec![Bytes::new()]).is_end_stream());
     }
 
     #[tokio::test]

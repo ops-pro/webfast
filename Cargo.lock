@@ -2403,6 +2403,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde-saphyr",
  "serde_json",

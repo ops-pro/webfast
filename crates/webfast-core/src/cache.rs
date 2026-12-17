@@ -1,7 +1,8 @@
 //! `cache` (cargo feature `proxy-cache`): responses of `reverse_proxy` kept in memory and answered
 //! from there, in the Caddyfile syntax of Caddy's cache-handler (Souin) — the global `cache` option
 //! and the `cache` directive, with `ttl`, `stale`, `default_cache_control`,
-//! `max_cacheable_body_bytes`, `cache_name`, `regex { exclude }` and `mode strict`.
+//! `max_cacheable_body_bytes`, `cache_name`, `regex { exclude }` and `mode strict` or
+//! `mode bypass_request`.
 //!
 //! The client is answered first. On a miss the upstream's body goes to the client as it comes,
 //! and its frames (`Bytes`: shared, not copied) are kept on the side before `encode` sees them;
@@ -17,10 +18,22 @@
 //! takes, and 304 for its validators. Past its freshness, within its stale window (`stale`, or the
 //! response's own stale-while-revalidate), a response is answered as it is while one conditional
 //! request refreshes it in the background; within `stale` (or stale-if-error) it also answers when
-//! the upstream fails. Misses are not collapsed: concurrent misses each go to the upstream.
+//! the upstream fails. Misses are not collapsed: concurrent misses each go to the upstream. What
+//! they bring is prepared once: a response with the content that is stored already (so also one a
+//! client's `no-cache` fetched, and a revalidation answered in full) takes the stored bodies as
+//! they are, and nothing is compressed again.
+//!
+//! What a client can and cannot do to the store. Its `Cache-Control` is gone by (`mode strict`,
+//! as the plugin's default): `no-cache` and `max-age` send its request to the upstream;
+//! `mode bypass_request` reads none of it. A request that may change the resource (not GET, HEAD,
+//! OPTIONS or TRACE) takes the stored response of its URI out when the upstream answers it 2xx or
+//! 3xx (RFC 9111 §4.4) — not when it arrives, and not when it is refused. A GET that carries a
+//! body is neither answered from the store nor kept: the body is no part of the key (`Carried`).
 //!
 //! WEB_PROXY_CACHE_MEMORY (64 MiB) bounds what the entries take; past it, the entries not asked
-//! for since the last round go first (CLOCK). The store outlives a reload.
+//! for since the last round go first (CLOCK). The store outlives a reload: an entry goes on with
+//! the new configuration's `reverse_proxy` to the same upstreams, and one whose upstreams nothing
+//! sends to any more is dropped (`reloaded`).
 
 use crate::background::{Budget, Seen, Worker};
 use crate::body::{Body, BoxError};
@@ -28,6 +41,7 @@ use crate::encode::{Encode, Encoding, contains_ignore_case, has_vary, starts_wit
 use crate::extensions::UpstreamCheck;
 use crate::handler::{Ctx, RenderedOp};
 use crate::proxy::ReverseProxy;
+use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -90,6 +104,10 @@ pub struct Settings {
     pub name: Arc<str>,
     /// `regex { exclude }`: request URIs (path and query) never answered from or kept in the cache.
     pub exclude: Option<Regex>,
+    /// `mode bypass_request`: the requests' own `Cache-Control` is not read (the plugin's word for
+    /// it). A client then cannot send its request past a stored response, nor keep its answer out
+    /// of the store; `mode strict`, the default, goes by what the request says (RFC 9111 §5.2.1).
+    pub bypass_request: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +119,7 @@ impl Default for Settings {
             max_body: None,
             name: Arc::from(DEFAULT_NAME),
             exclude: None,
+            bypass_request: false,
         }
     }
 }
@@ -177,6 +196,9 @@ pub struct Miss {
     store: bool,
     /// The client asked for the upstream's answer (no-cache, max-age): `Cache-Status: fwd=request`.
     forced: bool,
+    /// The request may change the resource (not GET or HEAD): nothing of it is kept, and what is
+    /// stored for its URI goes when the upstream answers that it took the request (`tee`).
+    changes: bool,
     /// Its credentials were checked here (src/handler.rs `Credentialed`): kept only when shared.
     pub(crate) credentialed: bool,
     /// The site's `encode` on the way to the proxy (src/handler.rs sets it): which encodings to
@@ -217,6 +239,20 @@ enum Keyed {
 }
 
 impl Keyed {
+    fn hash(&self) -> u64 {
+        match self {
+            Keyed::Asked { hash, .. } => *hash,
+            Keyed::Known(key) => key.hash,
+        }
+    }
+
+    fn https(&self) -> bool {
+        match self {
+            Keyed::Asked { https, .. } => *https,
+            Keyed::Known(key) => key.https,
+        }
+    }
+
     fn hostport(&self) -> &str {
         match self {
             Keyed::Asked { hostport, .. } => hostport.as_str(),
@@ -407,13 +443,44 @@ fn header_small(n: u64) -> HeaderValue {
 /// How a background request reaches the upstream again: the proxy, and the request as it was sent
 /// without the client's identity, credentials, cookies and conditions.
 struct Fetch {
-    proxy: Arc<ReverseProxy>,
+    /// The `reverse_proxy` to ask by: the one that filled the entry, and after a reload the new
+    /// configuration's to the same upstreams (`reloaded`).
+    proxy: ArcSwap<ReverseProxy>,
+    /// The upstreams that proxy names: what the request checks are bound to (`refused`), and
+    /// what a reload finds the entry's next proxy by.
+    upstreams: Vec<Authority>,
     path_and_query: Box<str>,
     headers: HeaderMap,
     /// The proxy's `header_down`, as it was filled in for that request.
     header_down: Vec<RenderedOp>,
     /// The name that request's TLS handshake asked the upstream for, when it was its own.
     server_name: Option<Box<str>>,
+}
+
+impl Fetch {
+    /// What it holds, for the entry's size: a request's headers are the client's to make long.
+    fn size(&self) -> usize {
+        let ops = self.header_down.iter().map(|op| match op {
+            RenderedOp::Set(name, value) | RenderedOp::Add(name, value) | RenderedOp::Default(name, value) => {
+                name.as_str().len() + value.as_ref().map_or(0, HeaderValue::len) + 32
+            }
+            RenderedOp::Delete(name) => name.as_str().len() + 32,
+            RenderedOp::DeletePrefix(prefix) => prefix.len() + 32,
+        });
+        header_bytes(&self.headers)
+            + ops.sum::<usize>()
+            + self.upstreams.iter().map(|named| named.as_str().len()).sum::<usize>()
+            + self.path_and_query.len()
+            + self.server_name.as_deref().map_or(0, str::len)
+    }
+}
+
+/// What a header map takes, near enough: its names and values, and what the map keeps of each.
+fn header_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 32)
+        .sum()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -506,6 +573,75 @@ static STORE: LazyLock<Store> = LazyLock::new(|| Store {
     budget: Mutex::new(Budget::new()),
 });
 
+/// A `reverse_proxy` a reload took out of a server's configuration, and the one of the new
+/// configuration that took its place (`None`: none sends to its upstreams).
+#[derive(Clone)]
+struct Replaced {
+    old: Weak<ReverseProxy>,
+    by: Option<Weak<ReverseProxy>>,
+}
+
+/// The proxies replaced that something still holds: read at every entry kept (`current`), written
+/// at a reload.
+static REPLACED: LazyLock<ArcSwap<Vec<Replaced>>> = LazyLock::new(ArcSwap::default);
+
+/// A reload put the `reverse_proxy`s `new` in the place of `old`, a server's before and after.
+/// The store outlives a reload, and an entry asks its upstream again by a proxy: each entry goes
+/// on with the new configuration's proxy to the same upstreams (as the Caddyfile names them; of
+/// several, the one in the same place among the proxies), so that the old proxy — its addresses,
+/// its connections, its health checks — goes with its configuration. An entry whose upstreams
+/// nothing sends to any more is dropped: the configuration no longer answers for them.
+pub(crate) fn reloaded(old: &[Arc<ReverseProxy>], new: &[Arc<ReverseProxy>]) {
+    let replaced: Vec<Replaced> = old
+        .iter()
+        .enumerate()
+        .filter(|(_, proxy)| !new.iter().any(|kept| Arc::ptr_eq(kept, proxy)))
+        .map(|(place, proxy)| Replaced {
+            old: Arc::downgrade(proxy),
+            by: new
+                .get(place)
+                .filter(|there| there.upstreams == proxy.upstreams)
+                .or_else(|| new.iter().find(|other| other.upstreams == proxy.upstreams))
+                .map(Arc::downgrade),
+        })
+        .collect();
+    REPLACED.rcu(|known| {
+        let mut all: Vec<Replaced> = known
+            .iter()
+            // What nothing holds any more can bring no entry.
+            .filter(|earlier| earlier.old.strong_count() > 0)
+            .map(|earlier| Replaced {
+                old: earlier.old.clone(),
+                // What took its place is replaced in turn: by what is in place now, so that each
+                // names a proxy of a configuration in place, however many reloads it is behind.
+                by: earlier
+                    .by
+                    .as_ref()
+                    .and_then(|by| match replaced.iter().find(|now| now.old.ptr_eq(by)) {
+                        Some(now) => now.by.clone(),
+                        None => Some(by.clone()),
+                    }),
+            })
+            .collect();
+        all.extend(replaced.iter().cloned());
+        all
+    });
+    STORE.rebind();
+}
+
+/// The proxy to ask by in the place of `proxy`: itself, unless a reload replaced it (`replaced`:
+/// what `REPLACED` holds). `None`: the configuration sends to its upstreams no more.
+fn current(replaced: &[Replaced], proxy: &Arc<ReverseProxy>) -> Option<Arc<ReverseProxy>> {
+    // A `Weak` keeps its allocation: the same address is the same proxy.
+    match replaced
+        .iter()
+        .find(|replaced| std::ptr::eq(replaced.old.as_ptr(), Arc::as_ptr(proxy)))
+    {
+        Some(found) => found.by.as_ref()?.upgrade(),
+        None => Some(proxy.clone()),
+    }
+}
+
 /// What the worker does.
 enum Job {
     Store(Box<Pending>, Vec<Bytes>),
@@ -548,7 +684,8 @@ impl Fetching {
                 header_down,
                 server_name,
             } => Arc::new(Fetch {
-                proxy,
+                upstreams: proxy.upstreams.clone(),
+                proxy: ArcSwap::new(proxy),
                 path_and_query: path_and_query.unwrap_or_else(|| key.uri.clone()),
                 headers: background_headers(headers),
                 header_down,
@@ -613,13 +750,38 @@ impl Cache {
         let method = ctx.req.method.clone();
         if method != Method::GET && method != Method::HEAD {
             // A request that may change the resource: what is stored for it is no longer to be
-            // trusted (RFC 9111 §4.4).
+            // trusted once the upstream has taken the request, which its answer tells (RFC 9111
+            // §4.4; `Miss::tee`). Not at its arrival: anybody can send a request that is then
+            // refused, or never reaches the upstream, and would take the stored response out
+            // each time.
             if !matches!(method, Method::OPTIONS | Method::TRACE) {
-                STORE.remove(hash, https, ctx.hostport(), uri);
+                ctx.req.extensions.insert(PendingMiss(Miss {
+                    key: Keyed::Asked {
+                        hash,
+                        https,
+                        hostport: HostPort::of(&ctx.req),
+                        uri: path_and_query,
+                    },
+                    settings: self.settings.clone(),
+                    store: false,
+                    forced: false,
+                    changes: true,
+                    credentialed: false,
+                    encode: None,
+                    fallback: None,
+                }));
             }
             return None;
         }
         let headers = &ctx.req.headers;
+        // What the request brings besides its head (`Carried`): the body is no part of the key.
+        let carried = match &ctx.body {
+            Some(body) if !http_body::Body::is_end_stream(body) => Carried::of(headers),
+            _ => Carried::Nothing,
+        };
+        if carried == Carried::Body {
+            return None;
+        }
         // Event streams and protocol switches are never kept (as Souin); ranges are the
         // upstream's to answer.
         if headers.contains_key(UPGRADE)
@@ -631,7 +793,10 @@ impl Cache {
         {
             return None;
         }
-        let asked = Directives::of(headers);
+        let asked = match self.settings.bypass_request {
+            true => Directives::default(),
+            false => Directives::of(headers),
+        };
         let now = Instant::now();
         let mut forced = asked.no_cache;
         let mut fallback = None;
@@ -661,7 +826,7 @@ impl Cache {
         if asked.only_if_cached {
             return Some(ctx.status(StatusCode::GATEWAY_TIMEOUT));
         }
-        let store = method == Method::GET && !asked.no_store;
+        let store = method == Method::GET && !asked.no_store && carried == Carried::Nothing;
         let credentialed = ctx.req.extensions.get::<crate::handler::Credentialed>().is_some();
         // The miss is boxed once, by the extensions; its key shares the request's texts.
         ctx.req.extensions.insert(PendingMiss(Miss {
@@ -674,11 +839,43 @@ impl Cache {
             settings: self.settings.clone(),
             store,
             forced,
+            changes: false,
             credentialed,
             encode: None,
             fallback,
         }));
         None
+    }
+}
+
+/// What a GET brings besides its head, as far as its head and its arrival tell. The body is no
+/// part of the key, and where an application reads it (a search asked for with GET and a body)
+/// the answer to one body is not the answer to the URI: kept, it would be given to everybody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carried {
+    /// Nothing: the request ended with its head.
+    Nothing,
+    /// A body, by what the head says of it (a `Content-Length` over 0, a `Transfer-Encoding`):
+    /// the upstream's to answer each time, and its answer is not kept.
+    Body,
+    /// The request has not ended, and says nothing of a body (HTTP/2, HTTP/3). Most often only
+    /// its end has yet to come, with the next packet; but a body may. What is stored answers it
+    /// as it would without one, and what the upstream answers it is not kept.
+    Unknown,
+}
+
+impl Carried {
+    /// Of a request that has not ended, by its head.
+    fn of(headers: &HeaderMap) -> Carried {
+        let told = headers.contains_key(TRANSFER_ENCODING)
+            || headers
+                .get_all(CONTENT_LENGTH)
+                .iter()
+                .any(|length| length.as_bytes().iter().any(|digit| *digit != b'0'));
+        match told {
+            true => Carried::Body,
+            false => Carried::Unknown,
+        }
     }
 }
 
@@ -693,10 +890,7 @@ async fn refused(ctx: &mut Ctx, entry: &Entry) -> Option<Response<Body>> {
         conn: &ctx.conn,
         at: crate::extensions::At::Hit,
     };
-    match hooks
-        .check(&mut ctx.req, body, client, &entry.fetch.proxy.upstreams)
-        .await
-    {
+    match hooks.check(&mut ctx.req, body, client, &entry.fetch.upstreams).await {
         Ok((body, _held)) => {
             ctx.body = Some(body);
             None
@@ -717,6 +911,15 @@ impl Miss {
             header_down,
             server_name,
         } = sent;
+        if self.changes {
+            // The upstream took a request that may have changed the resource: what is stored for
+            // its URI goes. A refusal (4xx, 5xx) changed nothing.
+            if parts.status.is_success() || parts.status.is_redirection() {
+                let key = &self.key;
+                STORE.remove(key.hash(), key.https(), key.hostport(), key.uri());
+            }
+            return body;
+        }
         if !parts.headers.contains_key(CACHE_CONTROL)
             && let Some(value) = &self.settings.default_cache_control
         {
@@ -1008,6 +1211,16 @@ impl Store {
         Some(entry.clone())
     }
 
+    /// The entry in place for a key, without counting as asked for.
+    fn peek(&self, key: &Keyed) -> Option<Arc<Entry>> {
+        let shard = self.shard(key.hash());
+        let entry = shard.get(&key.hash())?;
+        entry
+            .key
+            .is(key.https(), key.hostport(), key.uri())
+            .then(|| entry.clone())
+    }
+
     fn remove(&self, hash: u64, https: bool, hostport: &str, uri: &str) {
         let removed = {
             let mut shard = self.shard(hash);
@@ -1053,7 +1266,21 @@ impl Store {
         if entry.size > max {
             return;
         }
-        let replaced = self.shard(entry.key.hash).insert(entry.key.hash, entry.clone());
+        let replaced = {
+            let mut shard = self.shard(entry.key.hash);
+            // Under the shard's lock, as `rebind` passes: an entry of a configuration that has
+            // been replaced meanwhile (its response was on its way, or waited for the worker, or
+            // came on a connection that keeps the old routing) goes on with the new one's proxy,
+            // or is not kept.
+            let fetch = &entry.fetch;
+            let asked_by = fetch.proxy.load_full();
+            match current(&REPLACED.load(), &asked_by) {
+                Some(now) if Arc::ptr_eq(&now, &asked_by) => {}
+                Some(now) => fetch.proxy.store(now),
+                None => return,
+            }
+            shard.insert(entry.key.hash, entry.clone())
+        };
         let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = replaced {
             budget.release(old.size);
@@ -1070,6 +1297,34 @@ impl Store {
                 }
             }
         });
+    }
+
+    /// A reload: every entry of a proxy replaced goes on with the one in its place, or goes.
+    fn rebind(&self) {
+        let replaced = REPLACED.load_full();
+        let mut released = 0;
+        for shard in &self.shards {
+            let mut shard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
+            shard.retain(|_, entry| {
+                let fetch = &entry.fetch;
+                let asked_by = fetch.proxy.load_full();
+                match current(&replaced, &asked_by) {
+                    Some(now) => {
+                        if !Arc::ptr_eq(&now, &asked_by) {
+                            fetch.proxy.store(now);
+                        }
+                        true
+                    }
+                    None => {
+                        released += entry.size;
+                        false
+                    }
+                }
+            });
+        }
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.release(released);
+        budget.retain(|weak| weak.strong_count() > 0);
     }
 
     /// Drops the entries past every window, and the order's dead references.
@@ -1090,6 +1345,19 @@ impl Store {
         budget.release(released);
         budget.retain(|weak| weak.strong_count() > 0);
     }
+}
+
+/// What the response at `hostport` + `path_and_query` (plain HTTP) counts for in the cache's
+/// memory, when it is stored — for tests and diagnostics.
+pub fn stored_size(hostport: &str, path_and_query: &str) -> Option<usize> {
+    STORE
+        .get(
+            STORE.hash(false, hostport, path_and_query),
+            false,
+            hostport,
+            path_and_query,
+        )
+        .map(|entry| entry.size)
 }
 
 /// Whether the response at `hostport` + `path_and_query` (plain HTTP) is in the cache — for tests
@@ -1202,7 +1470,8 @@ impl Entry {
 /// A whole response from the tee: decoded, encoded as the site's `encode` lists, stored.
 async fn store(pending: Pending, pieces: Vec<Bytes>) {
     let raw = join(pieces);
-    if let Some(entry) = build(pending, raw).await {
+    let known = STORE.peek(&pending.miss.key);
+    if let Some(entry) = build(pending, raw, known.as_deref()).await {
         STORE.insert(Arc::new(entry));
     }
 }
@@ -1218,7 +1487,11 @@ fn join(mut pieces: Vec<Bytes>) -> Bytes {
     joined.freeze()
 }
 
-async fn build(pending: Pending, raw: Bytes) -> Option<Entry> {
+/// The entry of a response. `known`: what is stored for its key now, whose bodies are taken as
+/// they are when the response brings the same content in the same way — the same response comes
+/// again whenever a client's `no-cache` fetches it, a revalidation is answered in full, or misses
+/// go side by side, and compressing at the highest level is the costliest thing the cache does.
+async fn build(pending: Pending, raw: Bytes, known: Option<&Entry>) -> Option<Entry> {
     let Pending {
         miss,
         status,
@@ -1254,9 +1527,14 @@ async fn build(pending: Pending, raw: Bytes) -> Option<Entry> {
         _ => origin.into_iter().collect(),
     };
     let etag = headers.remove(ETAG);
+    let same = known.filter(|known| known.origin == origin && known.offer == offer && known.identity.body == identity);
     let mut encoded: [Option<Variant>; 3] = [None, None, None];
     for &encoding in &offer {
-        let variant = if Some(encoding) == origin {
+        let variant = if let Some(known) = same {
+            known.encoded[encoding as usize]
+                .as_ref()
+                .map(|variant| variant.body.clone())
+        } else if Some(encoding) == origin {
             Some(raw.clone())
         } else {
             let theirs = if origin.is_some() {
@@ -1285,10 +1563,10 @@ async fn build(pending: Pending, raw: Bytes) -> Option<Entry> {
         headers.remove(name);
     }
     headers.remove(&CACHE_STATUS);
-    let header_bytes: usize = headers.iter().map(|(n, v)| n.as_str().len() + v.len() + 32).sum();
     let size = identity.len()
         + encoded.iter().flatten().map(|v| v.body.len()).sum::<usize>()
-        + header_bytes
+        + header_bytes(&headers)
+        + fetch.size()
         + key.hostport.len()
         + key.uri.len()
         + 512;
@@ -1363,6 +1641,7 @@ async fn fetch_encoded(fetch: &Fetch, encoding: Encoding, identity: &Bytes, cap:
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding.name()));
     let response = fetch
         .proxy
+        .load_full()
         .fetch(&fetch.path_and_query, headers, fetch.server_name.as_deref())
         .await
         .ok()?;
@@ -1420,6 +1699,7 @@ async fn revalidate(entry: Arc<Entry>) {
     };
     let response = match fetch
         .proxy
+        .load_full()
         .fetch(&fetch.path_and_query, headers, fetch.server_name.as_deref())
         .await
     {
@@ -1501,6 +1781,7 @@ async fn revalidate(entry: Arc<Entry>) {
                     settings: entry.settings.clone(),
                     store: true,
                     forced: false,
+                    changes: false,
                     // Stored before as shared, or the request had no credentials.
                     credentialed: false,
                     encode: entry.encode.clone(),
@@ -1512,7 +1793,7 @@ async fn revalidate(entry: Arc<Entry>) {
                 received,
                 fetch: Fetching::Ready(entry.fetch.clone()),
             };
-            match build(pending, raw).await {
+            match build(pending, raw, Some(&entry)).await {
                 Some(fresh) => STORE.insert(Arc::new(fresh)),
                 None => STORE.evict(&entry),
             }
@@ -1529,7 +1810,9 @@ impl crate::extensions::ProxyObserver for Observer {
 
     fn begin(&self, ctx: &mut Ctx) -> Self::Pending {
         let mut miss = ctx.req.extensions.remove::<PendingMiss>().map(|m| m.0);
-        if let Some(miss) = miss.as_mut() {
+        if let Some(miss) = miss.as_mut()
+            && !miss.changes
+        {
             // The site's `encode` the request passed: what a kept answer is compressed with.
             miss.encode = ctx.encode.clone();
             if ctx.req.extensions.get::<crate::handler::Credentialed>().is_some() {
@@ -1545,7 +1828,7 @@ impl crate::extensions::ProxyObserver for Observer {
 
     /// A miss stores what the upstream answered, by the headers it was asked with.
     fn wants_sent(&self, pending: &Self::Pending) -> bool {
-        pending.is_some()
+        pending.as_ref().is_some_and(|miss| !miss.changes)
     }
 
     fn observe(
@@ -1572,6 +1855,68 @@ mod tests {
             map.append(*name, HeaderValue::from_str(value).unwrap());
         }
         map
+    }
+
+    /// The `reverse_proxy`s of a configuration that has one to each of `upstreams`.
+    fn proxies(upstreams: &[&str]) -> Vec<Arc<ReverseProxy>> {
+        let routes: String = upstreams
+            .iter()
+            .enumerate()
+            .map(|(place, upstream)| format!("\treverse_proxy /{place}/* {upstream}\n"))
+            .collect();
+        let text = format!(":8080 {{\n{routes}}}\n");
+        let file = crate::caddyfile::parse_str(&text, std::path::Path::new("Caddyfile")).unwrap();
+        crate::load_parsed(&file, 1 << 24).unwrap().proxies()
+    }
+
+    #[test]
+    fn a_proxy_replaced_is_followed_to_the_one_in_place() {
+        let is = |found: Option<Arc<ReverseProxy>>, wanted: &Arc<ReverseProxy>| {
+            found.is_some_and(|found| Arc::ptr_eq(&found, wanted))
+        };
+        let first = proxies(&["127.0.0.1:9000", "127.0.0.1:9001"]);
+        assert!(
+            is(current(&REPLACED.load(), &first[0]), &first[0]),
+            "not replaced: itself"
+        );
+        // A reload: the one to the same upstreams takes its place; the other's are sent to no more.
+        let second = proxies(&["127.0.0.1:9000"]);
+        reloaded(&first, &second);
+        assert!(is(current(&REPLACED.load(), &first[0]), &second[0]));
+        assert!(current(&REPLACED.load(), &first[1]).is_none());
+        assert!(is(current(&REPLACED.load(), &second[0]), &second[0]));
+        // Replaced again while something still holds the first (a response on its way, a
+        // connection that keeps its routing): followed to what is in place now, with the one
+        // between gone.
+        let third = proxies(&["127.0.0.1:9002", "127.0.0.1:9000"]);
+        reloaded(&second, &third);
+        drop(second);
+        assert!(is(current(&REPLACED.load(), &first[0]), &third[1]));
+        // Of several to the same upstreams, the one in the same place among the proxies.
+        let twins = proxies(&["127.0.0.1:9000", "127.0.0.1:9000"]);
+        let after = proxies(&["127.0.0.1:9000", "127.0.0.1:9000"]);
+        reloaded(&twins, &after);
+        assert!(is(current(&REPLACED.load(), &twins[0]), &after[0]));
+        assert!(is(current(&REPLACED.load(), &twins[1]), &after[1]));
+        // What nothing holds any more is forgotten at the next reload.
+        let (gone, kept) = (Arc::downgrade(&first[0]), Arc::downgrade(&twins[0]));
+        drop(first);
+        reloaded(&[], &[]);
+        let known = REPLACED.load_full();
+        assert!(!known.iter().any(|replaced| replaced.old.ptr_eq(&gone)));
+        assert!(known.iter().any(|replaced| replaced.old.ptr_eq(&kept)));
+    }
+
+    #[test]
+    fn a_request_that_has_not_ended_tells_of_a_body_or_does_not() {
+        assert_eq!(Carried::of(&headers(&[("content-length", "3")])), Carried::Body);
+        assert_eq!(
+            Carried::of(&headers(&[("transfer-encoding", "chunked")])),
+            Carried::Body
+        );
+        // No length, or none to speak of: its end may be all that has yet to come.
+        assert_eq!(Carried::of(&headers(&[])), Carried::Unknown);
+        assert_eq!(Carried::of(&headers(&[("content-length", "0")])), Carried::Unknown);
     }
 
     #[test]

@@ -469,8 +469,12 @@ use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 
-/// What an upstream of the tests below answers: the request's body back on `/echo`, else what it
-/// saw of the request.
+/// What `/big` answers: more than the sockets between the proxy and a client that reads nothing
+/// take, so the rest waits at the upstream's connection.
+static BIG: std::sync::LazyLock<Bytes> = std::sync::LazyLock::new(|| Bytes::from(vec![b'x'; 32 << 20]));
+
+/// What an upstream of the tests below answers: the request's body back on `/echo`, 32 MiB on
+/// `/big`, else what it saw of the request.
 fn seen(
     how: &str,
     version: http::Version,
@@ -481,6 +485,9 @@ fn seen(
 ) -> Bytes {
     if uri.path() == "/echo" {
         return body;
+    }
+    if uri.path() == "/big" {
+        return BIG.clone();
     }
     let field = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("-");
     // The host a request is for: its `:authority` over HTTP/2 and HTTP/3, its Host before them.
@@ -499,6 +506,12 @@ fn seen(
 /// from the first byte, as h2c is). `once`: every connection is told to finish after its first
 /// answer, as an upstream that restarts does.
 async fn upstream_h2(tls: Option<rustls::ServerConfig>, once: bool) -> SocketAddr {
+    upstream_h2_taking(tls, once, None).await
+}
+
+/// The same, with how many requests a connection of its takes at once over HTTP/2 (`streams`).
+/// `/slow` takes it a second to answer.
+async fn upstream_h2_taking(tls: Option<rustls::ServerConfig>, once: bool, streams: Option<u32>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let connections = Arc::new(AtomicUsize::new(0));
@@ -512,10 +525,10 @@ async fn upstream_h2(tls: Option<rustls::ServerConfig>, once: bool) -> SocketAdd
                     Some(acceptor) => {
                         if let Ok(stream) = acceptor.accept(tcp).await {
                             let sni = stream.get_ref().1.server_name().unwrap_or("-").to_string();
-                            serve_h2(TokioIo::new(stream), format!("tls=yes sni={sni}"), nth, once).await;
+                            serve_h2(TokioIo::new(stream), format!("tls=yes sni={sni}"), nth, once, streams).await;
                         }
                     }
-                    None => serve_h2(TokioIo::new(tcp), "tls=no".to_string(), nth, once).await,
+                    None => serve_h2(TokioIo::new(tcp), "tls=no".to_string(), nth, once, streams).await,
                 }
             });
         }
@@ -523,7 +536,7 @@ async fn upstream_h2(tls: Option<rustls::ServerConfig>, once: bool) -> SocketAdd
     addr
 }
 
-async fn serve_h2<T>(io: T, how: String, nth: usize, once: bool)
+async fn serve_h2<T>(io: T, how: String, nth: usize, once: bool, streams: Option<u32>)
 where
     T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -534,6 +547,9 @@ where
         async move {
             let (parts, body) = request.into_parts();
             let body = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            if parts.uri.path() == "/slow" {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             let text = seen(&how, parts.version, &parts.uri, &parts.headers, body, nth);
             if once {
                 said.notify_one();
@@ -541,7 +557,10 @@ where
             Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(text)))
         }
     });
-    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    if let Some(streams) = streams {
+        builder.http2().max_concurrent_streams(streams);
+    }
     let connection = builder.serve_connection(io, service);
     tokio::pin!(connection);
     let mut finishing = false;
@@ -783,6 +802,81 @@ async fn h2c_is_http2_without_tls() {
 }
 
 #[tokio::test]
+async fn responses_nobody_reads_do_not_hold_up_the_others_of_their_connection() {
+    let addr = upstream_h2(None, false).await;
+    let (running, port) = start(&proxying(&format!("h2c://{addr}"), "")).await;
+    // Clients that ask for 32 MiB and read none of it. What the proxy has taken of each response
+    // and not passed on is counted against the connection the requests share.
+    let mut silent = Vec::new();
+    for _ in 0..6 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = "GET /big HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).await.unwrap();
+        silent.push(stream);
+    }
+    // The other requests to the upstream are answered all the while, on the same connection.
+    let until = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < until {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(3), text(port, "/"))
+            .await
+            .expect("a request beside responses that nobody reads is answered");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.ends_with("connection=1"), "the shared connection: {body}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // And a response read late comes whole.
+    let mut late = silent.pop().unwrap();
+    let mut answer = Vec::new();
+    late.read_to_end(&mut answer).await.unwrap();
+    assert!(
+        answer.starts_with(b"HTTP/1.1 200 "),
+        "{:?}",
+        &answer[..answer.len().min(64)]
+    );
+    let head = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("a head");
+    assert_eq!(answer.len() - head - 4, BIG.len());
+    assert!(answer[head + 4..].iter().all(|byte| *byte == b'x'));
+    drop(silent);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// An upstream says how many requests a connection of its takes at once
+/// (SETTINGS_MAX_CONCURRENT_STREAMS). Those past it waited for a stream of the one connection the
+/// requests shared; they go on another now, as Go's transport has it for Caddy.
+#[tokio::test]
+async fn a_full_http2_connection_to_an_upstream_is_joined_by_another() {
+    // Two requests a connection.
+    let addr = upstream_h2_taking(None, false, Some(2)).await;
+    let (running, port) = start(&proxying(&format!("h2c://{addr}"), "")).await;
+    // The first connection, and with it what the upstream takes.
+    let (status, body) = text(port, "/").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.ends_with("connection=1"), "{body}");
+
+    // Eight requests of a second each, side by side.
+    let started = std::time::Instant::now();
+    let eight = (0..8).map(|_| tokio::spawn(text(port, "/slow"))).collect::<Vec<_>>();
+    let mut on = std::collections::BTreeMap::new();
+    for handle in eight {
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        *on.entry(body.rsplit_once(' ').unwrap().1.to_string()).or_insert(0) += 1;
+    }
+    let took = started.elapsed();
+    // Four seconds when they shared the one connection, two at a time.
+    assert!(
+        took < Duration::from_millis(1800),
+        "{took:?} for eight requests of a second each: {on:?}"
+    );
+    // Two a connection, on four of them.
+    assert_eq!(on.values().copied().collect::<Vec<_>>(), [2, 2, 2, 2], "{on:?}");
+    // The first connection takes the requests again when it has room.
+    let (_, body) = text(port, "/").await;
+    assert!(body.ends_with("connection=1"), "{body}");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn http3_is_spoken_when_asked_for() {
     let pki = Pki::new();
     let addr = upstream_h3(&pki).await;
@@ -891,24 +985,31 @@ async fn the_name_asked_for_can_be_the_request_s() {
     let both = [b"h2".as_slice(), b"http/1.1".as_slice()];
     // The same over HTTP/1.1, HTTP/2 and HTTP/3: the handshake asks for the request's host, the
     // certificate is verified for it, and each name has its connections to itself.
-    for (addr, versions) in [
-        (upstream(Some(pki.server.clone())).await, ""),
-        (upstream_h2(Some(pki.offering(&both)), false).await, ""),
-        (upstream_h3(&pki).await, "\t\t\tversions 3\n"),
+    for (over, addr, versions) in [
+        ("HTTP/1.1", upstream(Some(pki.server.clone())).await, ""),
+        ("HTTP/2", upstream_h2(Some(pki.offering(&both)), false).await, ""),
+        ("HTTP/3", upstream_h3(&pki).await, "\t\t\tversions 3\n"),
     ] {
         let named = trusting(&pki, &format!("{versions}\t\t\ttls_server_name {{host}}\n"));
-        let (running, port) = start(&proxying(&format!("https://{addr}"), &named)).await;
+        // One thread serves the connections: a connection to the upstream is then back with its
+        // name as soon as its response has been read. With several it comes back when the thread
+        // that made it has seen the response's end, and a request that comes before that makes
+        // another connection — which one a request came on would hang on the threads' turns.
+        let mut config = try_load(&proxying(&format!("https://{addr}"), &named)).unwrap();
+        config.servers[0].workers = Some(1);
+        let running = server::start(config).await.unwrap();
+        let port = running.bound[0].1.port();
         let (status, name, first) = as_host(port, "backend.test").await;
-        assert_eq!((status, name.as_str()), (200, "backend.test"), "{addr} {versions}");
+        assert_eq!((status, name.as_str()), (200, "backend.test"), "{over}");
         let (_, _, again) = as_host(port, "backend.test").await;
-        assert_eq!(again, first, "the name's connection is kept for it");
+        assert_eq!(again, first, "{over}: the name's connection is kept for it");
         // Another name: a handshake of its own, so a connection of its own.
         let (status, name, second) = as_host(port, "second.test").await;
-        assert_eq!((status, name.as_str()), (200, "second.test"));
-        assert_ne!(second, first, "a connection made for one name is not another's");
+        assert_eq!((status, name.as_str()), (200, "second.test"), "{over}");
+        assert_ne!(second, first, "{over}: a connection made for one name is not another's");
         // Written in another case it is the same name.
         let (status, name, back) = as_host(port, "Backend.TEST").await;
-        assert_eq!((status, name.as_str(), back), (200, "backend.test", first));
+        assert_eq!((status, name.as_str(), back), (200, "backend.test", first), "{over}");
         // A name the certificate is not for: no connection. However often: the name is the
         // client's choice, so its failures are not held against the server (three connections
         // in a row that cannot be made would otherwise mark it for everybody).
@@ -919,10 +1020,84 @@ async fn the_name_asked_for_can_be_the_request_s() {
         assert_eq!(
             (status, name.as_str()),
             (200, "backend.test"),
-            "the server is not marked"
+            "{over}: the server is not marked"
         );
         running.shutdown(Duration::from_secs(1)).await;
     }
+}
+
+/// An upstream over TLS as `upstream`, whose answer to `/held` stops between its head and its
+/// body until another connection is made to it.
+async fn upstream_holding(tls: Arc<rustls::ServerConfig>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (made, _) = tokio::sync::watch::channel(0usize);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut nth = 0;
+            made.send_modify(|made| {
+                *made += 1;
+                nth = *made;
+            });
+            let (tls, mut later) = (tls.clone(), made.subscribe());
+            tokio::spawn(async move {
+                let Ok(mut stream) = tokio_rustls::TlsAcceptor::from(tls).accept(tcp).await else {
+                    return;
+                };
+                let sni = stream.get_ref().1.server_name().unwrap_or("-").to_string();
+                while let Some(head) = read_head(&mut stream).await {
+                    let body = format!("sni={sni} xfh={} connection={nth}", field(&head, "x-forwarded-host"));
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    if stream.write_all(answer.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if head.starts_with("GET /held") {
+                        let _ = stream.flush().await;
+                        let _ = later.wait_for(|&made| made > nth).await;
+                    }
+                    if stream.write_all(body.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_name_is_kept_while_its_connection_carries_a_response() {
+    let pki = Pki::new();
+    let addr = upstream_holding(pki.server.clone()).await;
+    let named = trusting(&pki, "\t\t\ttls_server_name {host}\n");
+    // One thread serves the connections, as above.
+    let mut config = try_load(&proxying(&format!("https://{addr}"), &named)).unwrap();
+    config.servers[0].workers = Some(1);
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+
+    // A response for one name is under way: its head has come, its body has not...
+    let mut held = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    held.write_all(b"GET /held HTTP/1.1\r\nHost: backend.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(10), read_head(&mut held))
+        .await
+        .expect("the head of a response comes before its body")
+        .unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    // ...when another name is seen for the first time. (Its connection lets the body come.)
+    let (status, name, second) = as_host(port, "second.test").await;
+    assert_eq!((status, name.as_str(), second.as_str()), (200, "second.test", "2"));
+    let mut body = String::new();
+    held.read_to_string(&mut body).await.unwrap();
+    assert!(body.ends_with("connection=1"), "{body}");
+    // The first name is known still, and its connection is there for it. Before, a name whose
+    // only connection carried a response was let go of as one that keeps none, and the
+    // connection was closed when the response had ended.
+    let (status, name, again) = as_host(port, "backend.test").await;
+    assert_eq!((status, name.as_str(), again.as_str()), (200, "backend.test", "1"));
+    running.shutdown(Duration::from_secs(1)).await;
 }
 
 #[tokio::test]

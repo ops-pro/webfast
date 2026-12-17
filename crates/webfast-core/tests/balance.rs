@@ -514,6 +514,21 @@ async fn a_name_is_resolved_through_the_resolvers_before_the_start() {
 }
 
 #[tokio::test]
+async fn a_reverse_proxy_in_handle_errors_has_its_name_resolved() {
+    // It is one of the configuration's, as those of the routes are.
+    let live = upstream().await;
+    let ns = nameserver([127, 0, 0, 1], Arc::new(AtomicBool::new(true)));
+    let (running, port) = start(&format!(
+        ":0 {{\n\terror /gone 410\n\thandle_errors {{\n\t\treverse_proxy app.test:{} {{\n\t\t\ttransport http {{\n\t\t\t\tresolvers {ns}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n",
+        live.addr.port()
+    ))
+    .await;
+    let answer = get(port, "/gone", &[]).await;
+    assert_eq!(answer.port(), live.addr.port(), "{}", answer.status);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
 async fn a_name_that_does_not_resolve_yet_gets_502_until_it_does() {
     let live = upstream().await;
     let known = Arc::new(AtomicBool::new(false));

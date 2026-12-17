@@ -1,11 +1,15 @@
 //! `cache` (feature `proxy-cache`): proxied responses kept in memory and answered from there, in
 //! every encoding the site's `encode` lists; what may not be stored goes to the upstream each
 //! time; stale answers while one conditional request revalidates, and when the upstream fails; an
-//! upstream that encodes is asked for its own other encodings.
+//! upstream that encodes is asked for its own other encodings. What a client cannot do to it: take
+//! a stored response out with a request that changed nothing, have the answer to its body given to
+//! the others, fill the memory with what it sent, or have the same content compressed again. And a
+//! reload: what is stored goes on with the new configuration.
 #![cfg(feature = "proxy-cache")]
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body::Frame;
 use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
@@ -15,10 +19,13 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use webfast_core::server::{self, Running};
 
 /// What the upstream was asked: per path, the requests' headers.
@@ -26,6 +33,8 @@ use webfast_core::server::{self, Running};
 struct Seen {
     requests: Mutex<HashMap<String, Vec<HeaderMap>>>,
     failing: AtomicBool,
+    /// The requests for `/api/slow` that have come, answered or not yet.
+    arriving: AtomicUsize,
 }
 
 impl Seen {
@@ -71,7 +80,14 @@ async fn upstream(seen: Arc<Seen>) -> SocketAddr {
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let seen = seen.clone();
-                    async move { Ok::<_, std::convert::Infallible>(answer(&seen, request)) }
+                    async move {
+                        // One path takes its time: its response is on its way while a test goes on.
+                        if request.uri().path() == "/api/slow" {
+                            seen.arriving.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
+                        Ok::<_, std::convert::Infallible>(answer(&seen, request))
+                    }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -84,6 +100,7 @@ async fn upstream(seen: Arc<Seen>) -> SocketAddr {
 
 fn answer(seen: &Seen, request: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
     let path = request.uri().path().to_string();
+    let method = request.method().clone();
     let headers = request.headers().clone();
     seen.requests
         .lock()
@@ -98,6 +115,16 @@ fn answer(seen: &Seen, request: Request<hyper::body::Incoming>) -> Response<Full
         .unwrap_or("")
         .to_string();
     let body: Vec<u8> = match path.as_str() {
+        // Takes nothing that would change it.
+        "/api/guarded" if method != Method::GET => {
+            response = response.status(403);
+            b"refused".to_vec()
+        }
+        // Takes what it is sent, and names what it made of it.
+        "/api/made" if method == Method::POST => {
+            response = response.status(303).header("location", "/api/made/1");
+            Vec::new()
+        }
         "/api/private" => {
             response = response.header("cache-control", "private, max-age=60");
             page(&path).into()
@@ -176,9 +203,13 @@ fn load(text: &str) -> anyhow::Result<webfast_core::config::Config> {
     webfast_core::load_parsed_reusing(&file, 1 << 24, None, None, webfast_core::watch::Watch::default(), &[])
 }
 
-async fn start(seen: &Arc<Seen>, cache: &str) -> (Running, u16) {
-    let addr = upstream(seen.clone()).await;
-    let text = format!(
+/// The site: `cache` as a test writes it, before a `reverse_proxy` with the options `proxy`.
+fn caddyfile(addr: SocketAddr, cache: &str, proxy: &str) -> String {
+    let options = match proxy {
+        "" => String::new(),
+        options => format!(" {{\n\t\t{options}\n\t}}"),
+    };
+    format!(
         "{{
 	cache {{
 		stale 30s
@@ -188,12 +219,16 @@ async fn start(seen: &Arc<Seen>, cache: &str) -> (Running, u16) {
 :0 {{
 	encode zstd br gzip
 	{cache}
-	reverse_proxy /api/* {addr}
+	reverse_proxy /api/* {addr}{options}
 	respond /page \"not proxied\"
 }}
 "
-    );
-    let running = server::start(load(&text).unwrap()).await.unwrap();
+    )
+}
+
+async fn start(seen: &Arc<Seen>, cache: &str) -> (Running, u16) {
+    let addr = upstream(seen.clone()).await;
+    let running = server::start(load(&caddyfile(addr, cache, "")).unwrap()).await.unwrap();
     let port = running.bound[0].1.port();
     (running, port)
 }
@@ -232,6 +267,19 @@ impl Got {
 }
 
 async fn send(port: u16, method: Method, path: &str, headers: &[(&str, &str)]) -> Got {
+    send_with(port, method, path, headers, b"").await
+}
+
+/// A request as written, on a connection of its own; what came back, as text.
+async fn raw(port: u16, request: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).await.unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn send_with(port: u16, method: Method, path: &str, headers: &[(&str, &str)], body: &'static [u8]) -> Got {
     let client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
     let mut request = Request::builder()
         .method(method)
@@ -240,7 +288,7 @@ async fn send(port: u16, method: Method, path: &str, headers: &[(&str, &str)]) -
         request = request.header(*name, *value);
     }
     let response = client
-        .request(request.body(Full::new(Bytes::new())).unwrap())
+        .request(request.body(Full::new(Bytes::from_static(body))).unwrap())
         .await
         .unwrap();
     let (status, headers) = (response.status(), response.headers().clone());
@@ -470,12 +518,308 @@ async fn an_upstream_that_encodes_is_asked_for_its_own_other_encodings() {
     running.shutdown(Duration::from_secs(1)).await;
 }
 
+#[tokio::test]
+async fn a_request_that_changed_nothing_leaves_what_is_stored() {
+    let seen = Arc::new(Seen::default());
+    // A DELETE is answered here, and never reaches the upstream.
+    let (running, port) = start(&seen, "cache\n\t@never method DELETE\n\trespond @never 405").await;
+    let hostport = format!("127.0.0.1:{port}");
+    get(port, "/api/guarded", &[]).await;
+    until_stored(port, "/api/guarded").await;
+
+    // The upstream refuses them: nothing changed there, and what is stored stays.
+    for method in [Method::POST, Method::PUT, Method::PATCH] {
+        let refused = send(port, method.clone(), "/api/guarded", &[]).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method}");
+        assert_eq!(refused.header("cache-status"), "", "{method}");
+        assert!(webfast_core::cache::is_stored(&hostport, "/api/guarded"), "{method}");
+    }
+    assert_eq!(seen.count("/api/guarded"), 4);
+    // One that never reaches the upstream.
+    let here = send(port, Method::DELETE, "/api/guarded", &[]).await;
+    assert_eq!(here.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(webfast_core::cache::is_stored(&hostport, "/api/guarded"));
+    let hit = get(port, "/api/guarded", &[]).await;
+    assert!(
+        hit.header("cache-status").starts_with("webfast; hit; ttl="),
+        "{}",
+        hit.header("cache-status")
+    );
+    assert_eq!(seen.count("/api/guarded"), 4);
+
+    // One the upstream takes, with a redirect to what it made: what is stored goes.
+    get(port, "/api/made", &[]).await;
+    until_stored(port, "/api/made").await;
+    let taken = send(port, Method::POST, "/api/made", &[]).await;
+    assert_eq!(taken.status, StatusCode::SEE_OTHER);
+    assert!(!webfast_core::cache::is_stored(&hostport, "/api/made"));
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn a_get_with_a_body_is_the_upstream_s_to_answer_each_time() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(&seen, "cache").await;
+    let hostport = format!("127.0.0.1:{port}");
+    // Its answer is not kept: the body is no part of the key.
+    for _ in 0..2 {
+        let got = send_with(port, Method::GET, "/api/bodied", &[], b"q=1").await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.header("cache-status"), "");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.count("/api/bodied"), 2);
+    assert!(!webfast_core::cache::is_stored(&hostport, "/api/bodied"));
+
+    // Nor is it answered with what a request without one left.
+    get(port, "/api/bodied", &[]).await;
+    until_stored(port, "/api/bodied").await;
+    let bodied = send_with(port, Method::GET, "/api/bodied", &[], b"q=2").await;
+    assert_eq!(bodied.header("cache-status"), "");
+    assert_eq!(seen.count("/api/bodied"), 4);
+    // The same of a body whose length is not told.
+    let chunked = raw(
+        port,
+        &format!(
+            "GET /api/bodied HTTP/1.1\r\nHost: {hostport}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nq=3\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(chunked.starts_with("HTTP/1.1 200"), "{chunked}");
+    assert!(!chunked.to_ascii_lowercase().contains("cache-status"), "{chunked}");
+    assert_eq!(seen.count("/api/bodied"), 5);
+
+    // What is stored is still there for the others.
+    let hit = get(port, "/api/bodied", &[]).await;
+    assert!(
+        hit.header("cache-status").starts_with("webfast; hit; ttl="),
+        "{}",
+        hit.header("cache-status")
+    );
+    assert_eq!(seen.count("/api/bodied"), 5);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A request body that comes when the test sends it: its length is not told, and its end is not
+/// there with the head.
+struct Later(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl http_body::Body for Later {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.0.poll_recv(cx).map(|data| data.map(|data| Ok(Frame::data(data))))
+    }
+}
+
+/// A GET over the HTTP/2 connection whose body comes 50 ms after its head; the `Cache-Status` of
+/// its response.
+async fn late(sender: &mut hyper::client::conn::http2::SendRequest<Later>, uri: String) -> String {
+    let (data, body) = tokio::sync::mpsc::channel(1);
+    let response = sender.send_request(Request::get(uri).body(Later(body)).unwrap());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = data.send(Bytes::from_static(b"q=1")).await;
+    });
+    let response = response.await.unwrap();
+    let status = response
+        .headers()
+        .get("cache-status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let _ = response.into_body().collect().await;
+    status
+}
+
+#[tokio::test]
+async fn a_body_the_head_tells_nothing_of_keeps_its_answer_out_of_the_store() {
+    let seen = Arc::new(Seen::default());
+    let addr = upstream(seen.clone()).await;
+    // HTTP/2 (without TLS here): a request may go on after its head with no word of it there.
+    let text = caddyfile(addr, "cache", "").replacen("{\n", "{\n\tservers {\n\t\tprotocols h1 h2c\n\t}\n", 1);
+    let running = server::start(load(&text).unwrap()).await.unwrap();
+    let port = running.bound[0].1.port();
+    let hostport = format!("127.0.0.1:{port}");
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let uri = format!("http://{hostport}/api/late");
+
+    // Nothing is stored: the upstream answers, and its answer is not kept — the body, when it
+    // comes, may be what the answer was made from.
+    assert_eq!(late(&mut sender, uri.clone()).await, "webfast; fwd=uri-miss");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!webfast_core::cache::is_stored(&hostport, "/api/late"));
+    assert_eq!(seen.count("/api/late"), 1);
+
+    // What a request without a body left answers it as it does any other: most often nothing
+    // but the end of such a request has yet to come.
+    get(port, "/api/late", &[]).await;
+    until_stored(port, "/api/late").await;
+    let status = late(&mut sender, uri).await;
+    assert!(status.starts_with("webfast; hit; ttl="), "{status}");
+    assert_eq!(seen.count("/api/late"), 2);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn what_a_request_was_sent_with_counts_in_the_memory_of_its_entry() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(&seen, "cache").await;
+    let hostport = format!("127.0.0.1:{port}");
+    // Two pages of one length; the second asked for with a long header, which is kept with the
+    // entry to ask the upstream again by.
+    let filler = "f".repeat(6000);
+    get(port, "/api/sized-a", &[]).await;
+    get(port, "/api/sized-b", &[("x-filler", &filler)]).await;
+    until_stored(port, "/api/sized-a").await;
+    until_stored(port, "/api/sized-b").await;
+    assert_eq!(seen.headers("/api/sized-b", 0)["x-filler"].len(), filler.len());
+    let plain = webfast_core::cache::stored_size(&hostport, "/api/sized-a").unwrap();
+    let filled = webfast_core::cache::stored_size(&hostport, "/api/sized-b").unwrap();
+    assert!(filled >= plain + filler.len(), "{plain} and {filled}");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn what_comes_again_unchanged_keeps_the_bodies_stored() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(&seen, "cache").await;
+    let text = page("/api/encoded");
+    get(port, "/api/encoded", &[("accept-encoding", "gzip")]).await;
+    until_stored(port, "/api/encoded").await;
+    assert_eq!(seen.count("/api/encoded"), 3, "its br and zstd asked for, once");
+
+    // A client's no-cache: the upstream answers it, with what is stored already.
+    let forced = get(
+        port,
+        "/api/encoded",
+        &[("accept-encoding", "gzip"), ("cache-control", "no-cache")],
+    )
+    .await;
+    assert_eq!(forced.header("cache-status"), "webfast; fwd=request; stored");
+    // The worker stores one answer after another: with the next one stored, this one is.
+    get(port, "/api/after", &[]).await;
+    until_stored(port, "/api/after").await;
+    assert_eq!(
+        seen.count("/api/encoded"),
+        4,
+        "the other encodings are the ones it had: not asked for again"
+    );
+    let hit = get(port, "/api/encoded", &[("accept-encoding", "br")]).await;
+    assert!(hit.header("cache-status").contains("hit"));
+    assert_eq!(&hit.body[..], &brotli(text.as_bytes(), 5)[..], "the upstream's own br");
+    let zstd = get(port, "/api/encoded", &[("accept-encoding", "zstd")]).await;
+    assert_eq!(zstd.header("content-encoding"), "zstd");
+    assert_eq!(zstd.text(), text);
+    assert_eq!(seen.count("/api/encoded"), 4);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn mode_bypass_request_reads_no_cache_control_of_the_requests() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(&seen, "cache {\n\t\tmode bypass_request\n\t}").await;
+    get(port, "/api/page", &[]).await;
+    until_stored(port, "/api/page").await;
+    for directive in ["no-cache", "max-age=0", "no-store", "only-if-cached"] {
+        let hit = get(port, "/api/page", &[("cache-control", directive)]).await;
+        assert!(
+            hit.header("cache-status").starts_with("webfast; hit; ttl="),
+            "{directive}: {}",
+            hit.header("cache-status")
+        );
+    }
+    assert_eq!(seen.count("/api/page"), 1);
+    // Nor do they keep an answer out of the store, or ask for one from it alone.
+    let kept = get(port, "/api/other", &[("cache-control", "no-store")]).await;
+    assert_eq!(kept.header("cache-status"), "webfast; fwd=uri-miss; stored");
+    let asked = get(port, "/api/third", &[("cache-control", "only-if-cached")]).await;
+    assert_eq!(asked.status, StatusCode::OK);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn after_a_reload_what_is_stored_asks_by_the_new_configuration() {
+    let seen = Arc::new(Seen::default());
+    let addr = upstream(seen.clone()).await;
+    // Health checks tell that a `reverse_proxy` is still there: they end with it.
+    let checked = caddyfile(addr, "cache", "health_uri /health\n\t\thealth_interval 50ms");
+    let mut running = server::start(load(&checked).unwrap()).await.unwrap();
+    let port = running.bound[0].1.port();
+    let hostport = format!("127.0.0.1:{port}");
+    get(port, "/api/stale", &[]).await;
+    until_stored(port, "/api/stale").await;
+    let stored = Instant::now();
+    until("health checks", || seen.count("/health") > 2).await;
+
+    // A response on its way while the configuration is replaced is kept after it.
+    let slow = tokio::spawn(async move { get(port, "/api/slow", &[]).await });
+    until("the slow request at the upstream", || {
+        seen.arriving.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    running
+        .reload(load(&caddyfile(addr, "cache", "")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(seen.count("/api/slow"), 0, "still on its way");
+    let slow = slow.await.unwrap();
+    assert_eq!(slow.header("cache-status"), "webfast; fwd=uri-miss; stored");
+    until_stored(port, "/api/slow").await;
+
+    // The `reverse_proxy` that was replaced is gone, its health checks with it: nothing that is
+    // stored holds it. (Six checks' time without one: it has gone.)
+    let waiting = Instant::now();
+    loop {
+        let checks = seen.count("/health");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if seen.count("/health") == checks {
+            break;
+        }
+        assert!(
+            waiting.elapsed() < Duration::from_secs(10),
+            "the reverse_proxy of the old configuration still checks"
+        );
+    }
+    // What it stored answers, and is asked about again by the new one.
+    tokio::time::sleep(Duration::from_millis(1100).saturating_sub(stored.elapsed())).await;
+    let stale = get(port, "/api/stale", &[]).await;
+    assert!(
+        stale.header("cache-status").ends_with("; fwd=stale"),
+        "{}",
+        stale.header("cache-status")
+    );
+    until("revalidated", || seen.count("/api/stale") == 2).await;
+    assert_eq!(seen.headers("/api/stale", 1)["if-none-match"], "\"s1\"");
+
+    // A configuration that sends there no more: what came from there goes with it.
+    let other = Arc::new(Seen::default());
+    let elsewhere = upstream(other.clone()).await;
+    running
+        .reload(load(&caddyfile(elsewhere, "cache", "")).unwrap())
+        .await
+        .unwrap();
+    assert!(!webfast_core::cache::is_stored(&hostport, "/api/stale"));
+    assert!(!webfast_core::cache::is_stored(&hostport, "/api/slow"));
+    let fresh = get(port, "/api/stale", &[]).await;
+    assert_eq!(fresh.header("cache-status"), "webfast; fwd=uri-miss; stored");
+    assert_eq!(other.count("/api/stale"), 1);
+    assert_eq!(seen.count("/api/stale"), 2);
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
 #[test]
 fn what_the_plugin_has_and_webfast_does_not_is_refused() {
     for (options, message) in [
         ("redis {\n\t\t\turl 127.0.0.1:6379\n\t\t}", "kept in memory"),
         ("cdn {\n\t\t\tprovider fastly\n\t\t}", "cdn is not supported"),
-        ("mode bypass", "only `mode strict`"),
+        ("mode bypass", "or `mode bypass_request`"),
+        ("mode bypass_response", "or `mode bypass_request`"),
         ("key {\n\t\t\tdisable_body\n\t\t}", "unsupported option"),
     ] {
         let text = format!("{{\n\tcache {{\n\t\t{options}\n\t}}\n}}\n:0 {{\n\tcache\n\trespond ok\n}}\n");
