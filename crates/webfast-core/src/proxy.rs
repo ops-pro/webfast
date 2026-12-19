@@ -394,10 +394,10 @@ impl ReverseProxy {
         };
         // What the observers take from the request before the upstream is called (a cache miss).
         let mut pending = PROXY.begin(&mut ctx);
-        // A WebSocket handshake on a connection that can be handed over (HTTP/1.1); anything else
+        // A WebSocket handshake on a connection or a stream that can be handed over; anything else
         // goes on as an ordinary request, its Upgrade dropped as hop-by-hop.
         if let Some(protocol) = upgrade_of(&ctx.req.headers)
-            && let Some(client) = ctx.req.extensions.remove::<OnUpgrade>()
+            && let Some(client) = ClientSide::of(&mut ctx.req.extensions)
         {
             return self.tunnel(ctx, protocol, client, held).await;
         }
@@ -788,15 +788,15 @@ impl ReverseProxy {
         &self,
         mut ctx: Ctx,
         protocol: HeaderValue,
-        client: OnUpgrade,
+        client: ClientSide,
         held: UpstreamHeld,
     ) -> Response<Body> {
         let place = ctx.req.extensions.get::<Place>().cloned();
-        // Over HTTP/2 the tunnel is one stream of a connection that goes on. It takes a place of
-        // its own among the open connections, as a tunnel over HTTP/1.1 has its connection's —
-        // one that finds none is refused before any upstream is asked — and it keeps its
-        // connection busy while open.
-        let over_stream = ctx.req.version == http::Version::HTTP_2;
+        // Over HTTP/2 and HTTP/3 the tunnel is one stream of a connection that goes on. It takes
+        // a place of its own among the open connections, as a tunnel over HTTP/1.1 has its
+        // connection's — one that finds none is refused before any upstream is asked — and it
+        // keeps its connection busy while open.
+        let over_stream = matches!(ctx.req.version, http::Version::HTTP_2 | http::Version::HTTP_3);
         let tunneling = match place
             .as_ref()
             .filter(|_| over_stream)
@@ -950,7 +950,7 @@ impl ReverseProxy {
             // Until the tunnel closes: it counts at its server, as open, and on its connection;
             // and the client connection's place is held.
             let _held = (lease, counted, tunneling, place.clone());
-            let (Ok(client), Ok(upstream)) = tokio::join!(client, upstream_io) else {
+            let (Some(client), Ok(upstream)) = tokio::join!(client.taken(), upstream_io) else {
                 return;
             };
             // What ends it from the server's side: its stop, a reload (after `stream_close_delay`,
@@ -987,12 +987,48 @@ impl ReverseProxy {
                     () = timed_out => End::Timeout,
                 }
             };
-            let closed = crate::tunnel::run(TokioIo::new(client), TokioIo::new(upstream), websocket, ours).await;
+            let upstream = TokioIo::new(upstream);
+            let closed = match client {
+                ClientIo::Connection(client) => {
+                    crate::tunnel::run(TokioIo::new(client), upstream, websocket, ours).await
+                }
+                ClientIo::Stream(client) => crate::tunnel::run(client, upstream, websocket, ours).await,
+            };
             if let Some(log) = log {
                 log.closed(status, closed.end.as_str(), closed.from_client, closed.to_client);
             }
         });
         ctx.respond_appending(Response::from_parts(parts, crate::body::empty()))
+    }
+}
+
+/// The client's side of a tunnel to be: its connection (HTTP/1.1) or a stream of it (HTTP/2),
+/// as hyper hands them over, or a stream of an HTTP/3 connection (src/h3.rs).
+enum ClientSide {
+    Connection(OnUpgrade),
+    Stream(crate::tunnel::OverStream),
+}
+
+/// The same once the answer's head has gone to the client.
+enum ClientIo {
+    Connection(hyper::upgrade::Upgraded),
+    Stream(tokio::io::DuplexStream),
+}
+
+impl ClientSide {
+    /// Of a request that can become a tunnel; `None` for any other.
+    fn of(extensions: &mut http::Extensions) -> Option<ClientSide> {
+        if let Some(client) = extensions.remove::<OnUpgrade>() {
+            return Some(ClientSide::Connection(client));
+        }
+        extensions.remove::<crate::tunnel::OverStream>().map(ClientSide::Stream)
+    }
+
+    async fn taken(self) -> Option<ClientIo> {
+        match self {
+            ClientSide::Connection(client) => client.await.ok().map(ClientIo::Connection),
+            ClientSide::Stream(client) => client.taken().await.map(ClientIo::Stream),
+        }
     }
 }
 

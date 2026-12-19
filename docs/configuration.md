@@ -48,16 +48,24 @@ the upstream see one handshake whichever way it came. The switch is answered 200
 it; a path that answers 2xx without switching (a file, a `respond`, an upstream that took the
 handshake for a plain GET) is answered 501, as is a CONNECT for another protocol.
 `WEB_H2_WEBSOCKET=off` stops offering it, and every WebSocket comes over HTTP/1.1 again (keep
-`h1` in `protocols` either way: other clients need it). Not over HTTP/3 yet (RFC 9220): the
-`h3` crate as released (0.0.8) refuses a request with `:protocol: websocket` as malformed before
-the server sees it, and no browser opens WebSocket over HTTP/3 so far; a client that could gets
-no offer of it and uses HTTP/2 or HTTP/1.1.
+`h1` in `protocols` either way: other clients need it).
+
+Over HTTP/3 it is the same (RFC 9220): the offer in the connection's settings, the same CONNECT
+on a request stream, the same handshake made of it, 200 for the switch and 501 for what did not
+switch — and the stream is the tunnel, its end the tunnel's close (the client's side ended
+when the upstream closed; five seconds for the client to end its own, then it is told to stop).
+No browser opens WebSocket over HTTP/3 so far; a client that does is served. A QUIC connection
+on which nothing is received for 30 s is closed, and a WebSocket may be quiet for longer: while
+a tunnel is quiet the server keeps its connection alive itself, every 10 s, with a stream of a
+type HTTP/3 reserves to be ignored (nothing is put in the tunnel's own bytes; QUIC's PING the
+library sends for every connection or for none). `WEB_H2_WEBSOCKET=off` takes this offer away
+too.
 
 A tunnel is one connection of the limits whichever way it was opened. Over HTTP/1.1 it keeps the
-place of the connection it took; on an HTTP/2 stream it takes a place of its own next to its
+place of the connection it took; on an HTTP/2 or HTTP/3 stream it takes a place of its own next to its
 connection's, counted for the same client address, and gives it back when it closes. So
 `WEB_MAX_CONNECTIONS` and `WEB_MAX_CONNECTIONS_PER_IP` bound a client's tunnels the same either
-way: a handshake over HTTP/2 that finds no place is answered 429 (the address's limit) or 503
+way: a handshake on a stream that finds no place is answered 429 (the address's limit) or 503
 (the server's) before any upstream is asked. Per upstream address, `unhealthy_request_count`
 counts a tunnel until it closes, with the requests under way (Upstreams). There is no directive
 for tunnels alone: as with nginx's `limit_conn`, a tunnel is counted by the limit on connections.
@@ -77,7 +85,7 @@ respond @foreign 403
 reverse_proxy app:8080
 ```
 
-The same matcher holds for a WebSocket opened over HTTP/2. A client that sends no `Origin` is no
+The same matcher holds for a WebSocket opened over HTTP/2 or HTTP/3. A client that sends no `Origin` is no
 browser on someone else's page and passes; without the `header Origin *` line it is refused too.
 recipes/websocket is this site whole, with `stream_timeout` and `stream_close_delay`.
 
@@ -91,7 +99,7 @@ they carry; a side that is in the middle of a frame is just closed. Another prot
 WebSocket is only closed.
 
 With `log`, a tunnel leaves two lines in the access log: the handshake's, as any request's, when
-it is answered (101; 200 over HTTP/2, where the method is `CONNECT`), and a second one when the
+it is answered (101; 200 over HTTP/2 and HTTP/3, where the method is `CONNECT`), and a second one when the
 tunnel closes — `"msg":"closed tunnel"`, the same `request`, with `duration` the tunnel's whole
 life, `bytes_read` what the client sent, `size` what was sent to it, and `closed_by`: `client` or
 `upstream` (whose Close frame came first, or whose connection ended first), `stop`, `reload`,
@@ -762,7 +770,6 @@ Caddy's directive has more. What is read, what is meant to come, and what is not
 | Meant to come                                                                                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `handle_response [<matcher>] { … }` with `status` and `header` response matchers, `replace_status`, `copy_response`, `copy_response_headers`                                                                                                                                       |
-| WebSocket over HTTP/3 (RFC 9220): with a release of the `h3` crate that reads `:protocol: websocket` (0.0.8 refuses the request as malformed; its repository has it). Then: `enable_extended_connect` in src/h3.rs, the request turned into the handshake as for HTTP/2 (src/server.rs `websocket_connect`), the stream handed to src/tunnel.rs, and a QUIC connection with a quiet tunnel kept from idling out |
 | `unix//path` upstreams; `transport fastcgi` and `php_fastcgi`                                                                                                                                                                                                                       |
 | `dynamic a` / `dynamic srv` (upstreams that come and go by a name's answer); `transport http { proxy_protocol, max_conns_per_host }`; `method`, `rewrite`; `health_follow_redirects`, `health_upstream`; `lb_retry_match`; a `trusted_proxies` of the proxy's own |
 
@@ -1267,7 +1274,7 @@ its own, documented there; a variable of a module the binary was built without s
 | `WEB_RUNTIME`                      | `per-core`  | `per-core`: a thread with its own runtime per listening socket (Unix); `shared`: one multi-threaded runtime for all connections                                                                                                                                    |
 | `WEB_RELOAD`                       | `immediate` | what a reload (SIGHUP) does to open connections: `immediate`, their next request gets the new configuration; `lazy`, they keep theirs until they close; `drain`, as lazy, each closed at a random moment within `WEB_RELOAD_DRAIN` (docs/operations.md, Reloading) |
 | `WEB_RELOAD_DRAIN`                 | `60s`       | with `WEB_RELOAD=drain`, the window over which the connections a reload leaves on the old configuration are closed; `0`: all at once                                                                                                                               |
-| `WEB_H2_WEBSOCKET`                 | `on`        | `off`: WebSocket over HTTP/2 (RFC 8441) is not offered, and browsers open every WebSocket over HTTP/1.1, on a connection of its own |
+| `WEB_H2_WEBSOCKET`                 | `on`        | `off`: WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) is not offered, and browsers open every WebSocket over HTTP/1.1, on a connection of its own |
 | `WEB_RATE_LIMIT_KEYS`              | `1000000`   | the keys a `rate_limit` zone holds at most (some 34 MiB when full); a full zone refuses a new key unless keys at rest can be dropped                                                                                                                               |
 | `WEB_RATE_LIMIT_DRY_RUN`           | `off`       | `on`: `rate_limit` refuses nothing, its zones only count and log what they would refuse                                                                                                                                                                            |
 | `WEB_MAX_UPSTREAM_REQUESTS_PER_IP` | `256`       | a client's requests at the upstreams at once (`reverse_proxy`, until the response ends; behind a trusted proxy, the client it names); more are refused with 429; `0`: no limit (docs/configuration.md, Rate limits)                                                |

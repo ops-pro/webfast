@@ -7,10 +7,14 @@
 //! confirmed is answered only if it is safe (GET, HEAD, OPTIONS) and is passed on with
 //! `Early-Data: 1`; anything else gets 425 Too Early and the browser repeats it after the handshake
 //! (RFC 8470).
+//!
+//! WebSocket (RFC 9220): a CONNECT with `:protocol: websocket` is the handshake said another way
+//! (src/server.rs `websocket_connect`), and when the upstream switches its request stream is the
+//! tunnel (`tunnel`), kept alive while it is quiet (`keep_alive`).
 
 use crate::body::{Body, BoxError, boxed};
 use crate::config::Limits;
-use crate::guard::{Activity, Admission, Due, Permit, Tracked};
+use crate::guard::{Activity, Admission, Due, Permit, Place, Tracked};
 use crate::server::{ConnState, ServerState, handle_with_log};
 use bytes::{Buf, Bytes};
 use h3::server::{RequestResolver, RequestStream};
@@ -25,7 +29,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// With this many handshakes under way, clients whose address is not yet proven get a Retry first
@@ -82,8 +86,7 @@ pub async fn serve(
         let handshakes = handshakes.clone();
         let state = state.clone();
         tokio::spawn(async move {
-            let _permit: Permit = permit;
-            if let Err(e) = connection(incoming, remote, state, stop, limits, handshakes).await {
+            if let Err(e) = connection(incoming, remote, state, stop, limits, handshakes, permit).await {
                 tracing::debug!(error = %e, "HTTP/3 connection ended with an error");
             }
         });
@@ -106,7 +109,12 @@ async fn connection(
     mut stop: watch::Receiver<bool>,
     limits: Limits,
     handshakes: Arc<AtomicUsize>,
+    permit: Permit,
 ) -> Result<(), BoxError> {
+    // The connection's place, kept to its end; a tunnel on one of its streams takes one of its
+    // own from it (src/guard.rs `Place::tunnel`).
+    let activity = Activity::new();
+    let place = Place::new(permit, stop.clone(), activity.clone());
     handshakes.fetch_add(1, Ordering::AcqRel);
     let handshake = Handshake(handshakes);
     // `confirmed`: the handshake has completed; until then requests are early data. With 0-RTT the
@@ -134,16 +142,15 @@ async fn connection(
     let retire = state.retire(&served);
     let hints = served.may_hint();
     let quic = conn.clone();
-    let activity = Activity::new();
-    // WebSocket over HTTP/3 (RFC 9220) is not offered (`enable_extended_connect` stays off): h3
-    // 0.0.8 knows only `webtransport` and `connect-udp` for `:protocol` and refuses a request
-    // with `websocket` as malformed before it gets here; its repository reads it. With that
-    // release: the offer here, the request as src/server.rs `websocket_connect` makes it for
-    // HTTP/2, the stream handed to src/tunnel.rs, and the idle timeout of a connection whose only
-    // traffic is a quiet tunnel (docs/configuration.md, What `reverse_proxy` reads).
+    // WebSocket over HTTP/3 (RFC 9220): offered by the setting that lets a client send a CONNECT
+    // with `:protocol` (WEB_H2_WEBSOCKET=off: not offered, as over HTTP/2). Such a request goes
+    // on as the handshake it stands for (src/server.rs `websocket_connect`), and its stream is
+    // the tunnel's (`tunnel`). What a tunnel needs of its connection, for the requests to take.
+    let tunnels = crate::server::stream_websocket().then(|| Arc::new((place.clone(), quic.clone())));
     // Headers past `max_header_size` get 431 from h3; a frame may still hold them encoded.
     let mut h3 = h3::server::builder()
         .max_field_section_size(limits.max_header as u64)
+        .enable_extended_connect(tunnels.is_some())
         .build::<_, Bytes>(crate::h3limit::Connection::new(
             conn,
             limits.h3_frame.max(limits.max_header as u64),
@@ -167,6 +174,8 @@ async fn connection(
     let mut armed: Option<Instant> = None;
     loop {
         let due = match closing {
+            // A tunnel on one of its streams outlives the close (src/guard.rs `drive`).
+            Some(_) if activity.has_tunnels() => activity.next(&limits).filter(|(_, due)| *due == Due::Cut),
             Some(since) => Some((since + limits.grace, Due::Cut)),
             None if stopping => None,
             None => activity.next(&limits),
@@ -183,9 +192,10 @@ async fn connection(
                     let served = served.clone();
                     let early = !confirmed;
                     let flight = activity.begin(Version::HTTP_3);
+                    let tunnels = tunnels.clone();
                     tokio::spawn(async move {
                         let _flight = flight;
-                        if let Err(e) = request(resolver, served, early, hints, limits).await {
+                        if let Err(e) = request(resolver, served, early, hints, limits, tunnels).await {
                             tracing::debug!(error = %e, "HTTP/3 request failed");
                         }
                     });
@@ -267,6 +277,7 @@ async fn request(
     early: bool,
     hints: bool,
     limits: Limits,
+    tunnels: Option<Arc<(Place, quinn::Connection)>>,
 ) -> Result<(), BoxError> {
     let (request, stream) = tokio::time::timeout(limits.read_header, resolver.resolve_request()).await??;
     let (mut send, recv) = stream.split();
@@ -292,7 +303,22 @@ async fn request(
     {
         parts.headers.insert(HOST, value);
     }
-    let body = RecvBody::body(recv);
+    // A CONNECT with `:protocol` (RFC 9220) may become a tunnel: what its stream carries is the
+    // tunnel's, not a request body, and the request takes what the proxy keeps when the upstream
+    // switches (`OverStream`) and its connection's place.
+    let mut upgrade = None;
+    let body = match tunnels
+        .filter(|_| parts.method == Method::CONNECT && parts.extensions.get::<h3::ext::Protocol>().is_some())
+    {
+        Some(tunnels) => {
+            let (taken, client) = crate::tunnel::OverStream::new();
+            parts.extensions.insert(client);
+            parts.extensions.insert(tunnels.0.clone());
+            upgrade = Some((taken, recv, tunnels));
+            crate::body::empty()
+        }
+        None => RecvBody::body(recv),
+    };
     let request = crate::server::stall_limited(Request::from_parts(parts, body), limits.stall);
     let (response, log) = if hints {
         // Early Hints (`respond 103`) go out as they come, while the final response is worked out.
@@ -331,8 +357,21 @@ async fn request(
     }
     head_parts.headers.remove("keep-alive");
     head_parts.headers.remove("proxy-connection");
+    // The upstream switched (the answer is the 200 of src/server.rs `connect_answer`, and the
+    // proxy kept its end): the stream is a tunnel once the head has gone. Any other answer goes
+    // out as it is, and what the client sends on is not read.
+    let switched = upgrade.filter(|(taken, ..)| head_parts.status == StatusCode::OK && !taken.is_closed());
     let result = async {
         within(&limits, send.send_response(Response::from_parts(head_parts, ()))).await?;
+        if let Some((taken, recv, tunnels)) = switched {
+            // The handshake's line is written now, as when its (empty) body has gone.
+            drop(body);
+            let (ours, theirs) = tokio::io::duplex(TUNNEL_BUFFER);
+            return match taken.send(theirs) {
+                Ok(()) => tunnel(&mut send, recv, ours, &tunnels.1).await,
+                Err(_) => within(&limits, send.finish()).await,
+            };
+        }
         if !head {
             send_body(&mut send, &mut body, &limits).await?;
         }
@@ -343,6 +382,142 @@ async fn request(
         send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
     }
     result
+}
+
+/// How much of a tunnel's bytes may wait between its stream and the tunnel, each way.
+const TUNNEL_BUFFER: usize = 64 * 1024;
+
+/// A tunnel quiet for this long has its connection kept from idling out (`keep_alive`): the
+/// connection is closed after 30 s with nothing received (src/server.rs), and a WebSocket may
+/// say nothing for longer.
+const TUNNEL_KEEP: Duration = Duration::from_secs(10);
+
+/// How long the client has to end its side once the tunnel has ended the other.
+const TUNNEL_GOODBYE: Duration = Duration::from_secs(5);
+
+/// How a tunnel's stream ended.
+enum Ended {
+    /// Both sides ended theirs.
+    Both,
+    /// The tunnel ended, and the client did not end its side: it is told to stop sending.
+    Ours,
+    /// The stream failed: it is reset.
+    Failed(BoxError),
+}
+
+/// A WebSocket tunnel on a request's stream (RFC 9220): the stream's data is the tunnel's bytes
+/// both ways, and its end the connection's close — `io` is the client's side of src/tunnel.rs
+/// `run`, which the proxy holds the other end of. A side that ends is ended on the other; the
+/// connection is kept from idling out while the tunnel is quiet.
+async fn tunnel(
+    send: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    mut recv: RequestStream<crate::h3limit::RecvStream, Bytes>,
+    io: tokio::io::DuplexStream,
+    quic: &quinn::Connection,
+) -> Result<(), BoxError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut from_tunnel, mut to_tunnel) = tokio::io::split(io);
+    // Bytes went one way or the other since the last look.
+    let moved = std::sync::atomic::AtomicBool::new(true);
+    let ended = {
+        let up = async {
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(mut data)) => {
+                        moved.store(true, Ordering::Relaxed);
+                        let bytes = data.copy_to_bytes(data.remaining());
+                        to_tunnel.write_all(&bytes).await?;
+                    }
+                    // The client ended its side: so it is said to the tunnel.
+                    Ok(None) => {
+                        let _ = to_tunnel.shutdown().await;
+                        return Ok::<(), BoxError>(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        let down = async {
+            let mut buffer = bytes::BytesMut::with_capacity(TUNNEL_BUFFER);
+            loop {
+                buffer.reserve(8 * 1024);
+                if from_tunnel.read_buf(&mut buffer).await? == 0 {
+                    // The tunnel ended (the upstream closed, or the server ends it): the
+                    // stream's end, after what was written.
+                    send.finish().await?;
+                    return Ok::<(), BoxError>(());
+                }
+                moved.store(true, Ordering::Relaxed);
+                send.send_data(buffer.split().freeze()).await?;
+            }
+        };
+        let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+        let (mut up_done, mut down_done) = (false, false);
+        let mut look = tokio::time::interval_at(tokio::time::Instant::now() + TUNNEL_KEEP, TUNNEL_KEEP);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut goodbye = std::pin::pin!(tokio::time::sleep(TUNNEL_GOODBYE));
+        loop {
+            tokio::select! {
+                result = &mut up, if !up_done => {
+                    up_done = true;
+                    match result {
+                        Ok(()) => {}
+                        // The tunnel is gone and takes no more: not the stream's failure.
+                        Err(_) if down_done => break Ended::Ours,
+                        Err(error) => break Ended::Failed(error),
+                    }
+                }
+                result = &mut down, if !down_done => {
+                    down_done = true;
+                    if let Err(error) = result {
+                        break Ended::Failed(error);
+                    }
+                    goodbye.as_mut().reset(tokio::time::Instant::now() + TUNNEL_GOODBYE);
+                }
+                _ = look.tick(), if !down_done => {
+                    if !moved.swap(false, Ordering::Relaxed) {
+                        keep_alive(quic);
+                    }
+                }
+                () = &mut goodbye, if down_done => break Ended::Ours,
+            }
+            if up_done && down_done {
+                break Ended::Both;
+            }
+        }
+    };
+    match ended {
+        Ended::Both => Ok(()),
+        Ended::Ours => {
+            recv.stop_sending(h3::error::Code::H3_NO_ERROR);
+            Ok(())
+        }
+        Ended::Failed(error) => {
+            recv.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            Err(error)
+        }
+    }
+}
+
+/// A stream type reserved to be ignored (RFC 9114 §6.2.3: 0x1f · N + 0x21, here N = 1), as a
+/// variable-length integer.
+const RESERVED_STREAM: [u8; 2] = [0x40, 0x40];
+
+/// Keeps the connection from idling out: a stream of a type every HTTP/3 peer ignores, opened
+/// and ended at once — a packet the client acknowledges, which is what counts for both sides'
+/// idle clocks. QUIC has a frame for this (PING) and quinn sends it only for every connection of
+/// an endpoint or for none; nothing is put in the tunnel's own bytes. Without a stream to open
+/// (the client allows no more), nothing is sent, and the client's own keeping alive is relied on.
+fn keep_alive(quic: &quinn::Connection) {
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let opening = std::pin::pin!(quic.open_uni());
+    if let Poll::Ready(Ok(mut stream)) = opening.poll(&mut cx) {
+        {
+            let writing = std::pin::pin!(stream.write_all(&RESERVED_STREAM));
+            let _ = writing.poll(&mut cx);
+        }
+        let _ = stream.finish();
+    }
 }
 
 async fn send_body(

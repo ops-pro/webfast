@@ -31,6 +31,27 @@ const GOODBYE: Duration = Duration::from_secs(1);
 /// WebSocket's "going away" (RFC 6455 §7.4.1): the server is going down, come back.
 const GOING_AWAY: [u8; 2] = 1001u16.to_be_bytes();
 
+/// The client's side of a tunnel that is a stream of an HTTP/3 connection (RFC 9220), in the
+/// request's extensions as hyper's `OnUpgrade` is for HTTP/1.1 and HTTP/2: what the proxy keeps
+/// when the upstream switched, and gets the stream by once the answer's head has gone to the
+/// client (src/h3.rs). Dropped, there is no tunnel, and the request is answered as any other.
+#[derive(Clone)]
+pub struct OverStream(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<tokio::io::DuplexStream>>>>);
+
+impl OverStream {
+    /// With what the stream's side gives the stream by, once the answer's head has gone.
+    pub fn new() -> (tokio::sync::oneshot::Sender<tokio::io::DuplexStream>, OverStream) {
+        let (taken, client) = tokio::sync::oneshot::channel();
+        (taken, OverStream(Arc::new(std::sync::Mutex::new(Some(client)))))
+    }
+
+    /// The stream, when the answer said the switch; `None` when it never did.
+    pub async fn taken(self) -> Option<tokio::io::DuplexStream> {
+        let client = self.0.lock().ok()?.take()?;
+        client.await.ok()
+    }
+}
+
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Tunnels open in the process now.

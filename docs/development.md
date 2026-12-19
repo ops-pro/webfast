@@ -113,7 +113,8 @@ sends handshakes through to an upstream written by hand: the tunnel both ways, w
 is sent, answers other than 101, another upstream when the connection fails, the connection
 limits, the Close frame at the shutdown, at `stream_timeout` and after a reload, the access log's
 line at a tunnel's close, the origin check of recipes/websocket, the tunnels an upstream takes,
-and WebSocket over HTTP/2 with the place a tunnel takes there. `tests/errors.rs` fails
+and WebSocket over HTTP/2 with the place a tunnel takes there, and over HTTP/3 with a tunnel
+quiet for longer than a QUIC connection may be. `tests/errors.rs` fails
 requests in each way a handler can and checks the `handle_errors` answers against what Caddy 2.11
 answers to the same Caddyfile. `tests/reload.rs` reloads a running server: the next request on an
 open connection gets the new sites, kept roots are not read again, the files watched and the

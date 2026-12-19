@@ -2,9 +2,18 @@
 
 ## Unreleased
 
-The libraries at their new versions, and the rest of the review: what was read in the code
-and not measured then.
+WebSocket over HTTP/3, the libraries at their new versions, and the rest of the review: what
+was read in the code and not measured then.
 
+- **WebSocket over HTTP/3 (RFC 9220).** The `h3` crate's release that reads `:protocol:
+  websocket` is out (0.0.9), and the server offers it as it does over HTTP/2: the CONNECT is
+  turned into the handshake the routes, the checks and the upstream know, the switch is
+  answered 200, anything that did not switch 501, and the request's stream is the tunnel — one
+  connection of the limits, closed with a Close frame when the server stops, with its line in
+  the access log. A quiet tunnel's QUIC connection (closed after 30 s with nothing received) is
+  kept alive by the server, every 10 s, with a stream of a type HTTP/3 reserves to be ignored.
+  `WEB_H2_WEBSOCKET=off` takes the offer away over HTTP/3 too. No browser opens WebSocket this
+  way so far.
 - Libraries: `h3` 0.0.9 and `h3-quinn` 0.0.12, `brotli` 9, `jsonschema` 0.66, `serde-saphyr` 3,
   `walkdir` 3, and the newest compatible versions of the rest. The tests of what YAML is read
   as pass as they were (the parser's option for numbers with underscores was renamed: `1_000`

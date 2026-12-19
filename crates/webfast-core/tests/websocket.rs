@@ -2,8 +2,8 @@
 //! connection fails), a 101 joins the two connections into a tunnel, any other answer passes as it
 //! is; tunnels count against the connection limits; the server ends them with a Close frame when
 //! it stops, when `stream_timeout` runs out and after a reload with `stream_close_delay`; a
-//! tunnel's close leaves a line in the access log; and WebSocket over HTTP/2 (RFC 8441) is the
-//! same tunnel on a stream.
+//! tunnel's close leaves a line in the access log; and WebSocket over HTTP/2 (RFC 8441) and over
+//! HTTP/3 (RFC 9220) is the same tunnel on a stream.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -879,5 +879,225 @@ mod over_http2 {
         assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
         drop((own, none, sender));
         running.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+/// WebSocket over HTTP/3 (RFC 9220): a CONNECT with `:protocol` = `websocket` on a request
+/// stream, which is then the tunnel.
+mod http3 {
+    use super::*;
+    use bytes::{Buf, Bytes};
+    use h3::ext::Protocol;
+    use http::{Method, Request, Response, StatusCode};
+    use std::sync::Arc;
+
+    type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+    type Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+    /// The site of `caddyfile` over TLS, and a client's HTTP/3 connection to it: one that offers
+    /// the extended CONNECT and keeps nothing alive itself.
+    async fn open(
+        limits: impl FnOnce(&mut webfast_core::config::Limits),
+    ) -> (
+        server::Running,
+        u16,
+        Sender,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("cert.pem"), certified.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), certified.signing_key.serialize_pem()).unwrap();
+        let site = format!(
+            "localhost:0 {{\n\ttls {} {}",
+            dir.path().join("cert.pem").display(),
+            dir.path().join("key.pem").display()
+        );
+        let mut config = load(&caddyfile(upstream().await).replacen(":0 {", &site, 1));
+        limits(&mut config.servers[0].limits);
+        let running = server::start(config).await.unwrap();
+        let port = running.bound[0].1.port();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certified.cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+        let connection = endpoint
+            .connect(SocketAddr::from(([127, 0, 0, 1], port)), "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut driver, sender) = h3::client::builder()
+            .enable_extended_connect(true)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let drive = tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            // The endpoint lives as long as the connection is driven.
+            drop(endpoint);
+        });
+        (running, port, sender, drive, dir)
+    }
+
+    async fn get(sender: &mut Sender, port: u16, path: &str) -> (StatusCode, Vec<u8>) {
+        let request = Request::get(format!("https://localhost:{port}{path}"))
+            .body(())
+            .unwrap();
+        let mut stream = sender.send_request(request).await.unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        (response.status(), rest_of(&mut stream).await)
+    }
+
+    /// CONNECT with `:protocol` (RFC 9220, as RFC 8441 §4).
+    async fn connect(sender: &mut Sender, port: u16, path: &str, protocol: Protocol) -> (Response<()>, Stream) {
+        let request = Request::builder()
+            .method(Method::CONNECT)
+            .uri(format!("https://localhost:{port}{path}"))
+            .extension(protocol)
+            .body(())
+            .unwrap();
+        let mut stream = sender.send_request(request).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), stream.recv_response())
+            .await
+            .expect("an answer")
+            .unwrap();
+        (response, stream)
+    }
+
+    /// `message` sent on the tunnel comes back as it is.
+    async fn echoed(stream: &mut Stream, message: &[u8]) {
+        stream.send_data(Bytes::copy_from_slice(message)).await.unwrap();
+        let mut back = Vec::new();
+        while back.len() < message.len() {
+            let mut data = tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
+                .await
+                .expect("the echo came back")
+                .unwrap()
+                .expect("the tunnel is open");
+            back.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        assert!(back == message, "{} bytes back for {}", back.len(), message.len());
+    }
+
+    /// What the stream still brings, to its end.
+    async fn rest_of(stream: &mut Stream) -> Vec<u8> {
+        let mut all = Vec::new();
+        loop {
+            let data = tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
+                .await
+                .expect("the stream ended")
+                .unwrap();
+            match data {
+                Some(mut data) => all.extend_from_slice(&data.copy_to_bytes(data.remaining())),
+                None => return all,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_is_a_stream_of_the_connection() {
+        // Far shorter than the tunnel stays quiet: a connection with a tunnel is not idle.
+        let (running, port, mut sender, drive, _dir) = open(|limits| limits.idle = Duration::from_millis(300)).await;
+        // A request first: with its answer the server's settings (the offer) have arrived.
+        assert_eq!(
+            get(&mut sender, port, "/plain").await,
+            (StatusCode::OK, b"plain".to_vec())
+        );
+
+        let (response, mut tunnel) = connect(&mut sender, port, "/ws/chat?room=1", Protocol::WEBSOCKET).await;
+        // The switch as HTTP/3 says it: 200, and none of the HTTP/1.1 handshake's fields.
+        assert_eq!(response.status(), StatusCode::OK);
+        let field = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        };
+        for gone in ["connection", "upgrade", "sec-websocket-accept"] {
+            assert!(!response.headers().contains_key(gone), "{gone}");
+        }
+        assert_eq!((field("x-site"), field("x-down")), ("1".to_string(), "yes".to_string()));
+        // The upstream got the handshake it knows, with a key made here.
+        assert_eq!(field("x-got-line"), "GET /ws/chat?room=1 HTTP/1.1");
+        assert_eq!(field("x-got-connection"), "upgrade");
+        assert_eq!(field("x-got-upgrade"), "websocket");
+        assert_eq!(field("x-got-key").len(), 24, "{:?}", field("x-got-key"));
+        assert_eq!(field("x-got-host"), format!("localhost:{port}"));
+        assert_eq!(field("x-got-up"), "yes");
+        echoed(&mut tunnel, &client_frame(b"hello")).await;
+        let large: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        let mut frame = vec![0x82, 0x80 | 127];
+        frame.extend_from_slice(&(large.len() as u64).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(&large);
+        echoed(&mut tunnel, &frame).await;
+
+        // Quiet for longer than `idle`: the connection stays, for the tunnel and for requests.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        echoed(&mut tunnel, &client_frame(b"still here")).await;
+        assert_eq!(get(&mut sender, port, "/plain").await.0, StatusCode::OK);
+
+        // What is no WebSocket is not answered as an open tunnel: a path that answers 200 is 501,
+        // a refusal is the refusal, another protocol is not spoken.
+        let status = |answer: (Response<()>, Stream)| answer.0.status();
+        assert_eq!(
+            status(connect(&mut sender, port, "/plain", Protocol::WEBSOCKET).await),
+            501
+        );
+        assert_eq!(
+            status(connect(&mut sender, port, "/other", Protocol::WEBSOCKET).await),
+            403
+        );
+        assert_eq!(
+            status(connect(&mut sender, port, "/ws", Protocol::CONNECT_UDP).await),
+            501
+        );
+        echoed(&mut tunnel, &client_frame(b"and still")).await;
+
+        // A second tunnel, which its client closes: the stream's end, both ways.
+        let (response, mut second) = connect(&mut sender, port, "/ws/two", Protocol::WEBSOCKET).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        echoed(&mut second, &client_frame(b"two")).await;
+        second.finish().await.unwrap();
+        assert_eq!(rest_of(&mut second).await, b"");
+        echoed(&mut tunnel, &client_frame(b"the first goes on")).await;
+
+        // The server stops: the tunnel is told to go, and its stream ends.
+        let started = Instant::now();
+        let stopping = tokio::spawn(running.shutdown(Duration::from_secs(10)));
+        assert_eq!(rest_of(&mut tunnel).await, GOING_AWAY);
+        drop((tunnel, sender));
+        stopping.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        let _ = tokio::time::timeout(Duration::from_secs(2), drive).await;
+    }
+
+    /// A QUIC connection nothing is received on for 30 s is closed (src/server.rs), and a
+    /// WebSocket may say nothing for longer: the server keeps the connection of a quiet tunnel
+    /// alive itself, here for a client that keeps nothing alive.
+    #[tokio::test]
+    async fn a_quiet_tunnel_keeps_its_connection_from_idling_out() {
+        let (running, port, mut sender, drive, _dir) = open(|_| {}).await;
+        assert_eq!(get(&mut sender, port, "/plain").await.0, StatusCode::OK);
+        let (response, mut tunnel) = connect(&mut sender, port, "/ws", Protocol::WEBSOCKET).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        echoed(&mut tunnel, &client_frame(b"before")).await;
+        tokio::time::sleep(Duration::from_secs(33)).await;
+        echoed(&mut tunnel, &client_frame(b"after")).await;
+        drop((tunnel, sender));
+        running.shutdown(Duration::from_secs(1)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), drive).await;
     }
 }

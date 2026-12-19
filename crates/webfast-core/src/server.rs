@@ -444,8 +444,9 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
             None,
         );
     }
-    // WebSocket over HTTP/2 (RFC 8441) goes on as the HTTP/1.1 handshake it stands for; another
-    // protocol asked for the same way is not spoken here (501, as RFC 9220 has it for HTTP/3).
+    // WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) goes on as the HTTP/1.1 handshake
+    // it stands for; another protocol asked for the same way is not spoken here (501, as RFC
+    // 9220 has it).
     let over_connect = match websocket_connect(&mut parts) {
         Ok(over_connect) => over_connect,
         Err(()) => return (refused(&connection.state, version, StatusCode::NOT_IMPLEMENTED), None),
@@ -552,7 +553,9 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
     // A request that may become a tunnel (src/proxy.rs) takes with it what the tunnel needs once
     // the request is over: the reloads of this port, to close after one (`stream_close_delay`),
     // and the site's log, for the line of its close.
-    if parts.extensions.get::<hyper::upgrade::OnUpgrade>().is_some() {
+    if parts.extensions.get::<hyper::upgrade::OnUpgrade>().is_some()
+        || parts.extensions.get::<crate::tunnel::OverStream>().is_some()
+    {
         parts.extensions.insert(crate::guard::Reloads {
             reloads: state.reloads.subscribe(),
             generation,
@@ -653,19 +656,28 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
     (response, log)
 }
 
-/// WebSocket over HTTP/2 (RFC 8441): a CONNECT with `:protocol` = `websocket` is the HTTP/1.1
+/// WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220): a CONNECT with `:protocol` = `websocket` is the HTTP/1.1
 /// handshake said another way, and is turned into it here — a GET with `Connection: Upgrade`,
 /// `Upgrade: websocket` and a key of the server's own — so that the routes, the request checks,
 /// the modules and the upstream all see the handshake they know. `Ok(true)`: it was one, and its
 /// answer goes back through `connect_answer`; `Err`: a CONNECT for another protocol.
 fn websocket_connect(parts: &mut http::request::Parts) -> Result<bool, ()> {
-    if parts.version != Version::HTTP_2 || parts.method != http::Method::CONNECT {
+    if parts.method != http::Method::CONNECT {
         return Ok(false);
     }
-    let Some(protocol) = parts.extensions.remove::<hyper::ext::Protocol>() else {
-        return Ok(false);
+    let websocket = match parts.version {
+        Version::HTTP_2 => match parts.extensions.remove::<hyper::ext::Protocol>() {
+            Some(protocol) => protocol.as_ref().eq_ignore_ascii_case(b"websocket"),
+            None => return Ok(false),
+        },
+        // Over HTTP/3 (RFC 9220) the same request, read by the h3 crate.
+        Version::HTTP_3 => match parts.extensions.remove::<h3::ext::Protocol>() {
+            Some(protocol) => protocol == h3::ext::Protocol::WEBSOCKET,
+            None => return Ok(false),
+        },
+        _ => return Ok(false),
     };
-    if !protocol.as_ref().eq_ignore_ascii_case(b"websocket") {
+    if !websocket {
         return Err(());
     }
     parts.method = http::Method::GET;
@@ -1388,8 +1400,9 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
     Ok(())
 }
 
-/// Whether WebSocket over HTTP/2 is offered: on unless WEB_H2_WEBSOCKET is `off`.
-fn h2_websocket() -> bool {
+/// Whether WebSocket is offered as a stream of a connection, over HTTP/2 and over HTTP/3: on
+/// unless WEB_H2_WEBSOCKET is `off`.
+pub(crate) fn stream_websocket() -> bool {
     !std::env::var("WEB_H2_WEBSOCKET").is_ok_and(|value| value.trim().eq_ignore_ascii_case("off"))
 }
 
@@ -1438,7 +1451,7 @@ impl Builders {
         // WebSocket over HTTP/2 (RFC 8441): the setting that lets a client open one as a stream
         // of a connection it already has (`websocket_connect`). WEB_H2_WEBSOCKET=off: not offered,
         // and clients open WebSocket over HTTP/1.1 as before.
-        if h2_websocket() {
+        if stream_websocket() {
             builder.http2().enable_connect_protocol();
         }
         Builders {

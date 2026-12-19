@@ -189,7 +189,7 @@ impl Place {
         }))
     }
 
-    /// A tunnel on one of the connection's streams (HTTP/2, RFC 8441). It takes a place of its
+    /// A tunnel on one of the connection's streams (HTTP/2, RFC 8441; HTTP/3, RFC 9220). It takes a place of its
     /// own, counted as its connection's is (for the same address, or for none behind a trusted
     /// proxy): a tunnel is one connection of the limits whichever way it was opened, as a
     /// WebSocket over HTTP/1.1 takes its whole connection. `Err`: the limit that leaves it none.
@@ -291,7 +291,7 @@ pub struct Activity {
     started: Instant,
     /// Requests whose response has not ended.
     active: AtomicUsize,
-    /// Tunnels open on its streams (HTTP/2), each counted in `active` too.
+    /// Tunnels open on its streams (HTTP/2, HTTP/3), each counted in `active` too.
     tunnels: AtomicUsize,
     seen_request: AtomicBool,
     /// The connection speaks HTTP/1.x (known with its first request): between requests the next
@@ -442,6 +442,11 @@ impl Activity {
     /// No request is in progress.
     pub fn is_quiet(&self) -> bool {
         self.active.load(Ordering::Acquire) == 0
+    }
+
+    /// A tunnel is open on one of the connection's streams (`Place::tunnel`).
+    pub fn has_tunnels(&self) -> bool {
+        self.tunnels.load(Ordering::Acquire) > 0
     }
 
     /// When the connection is next due for something, and what; `None` with requests in progress
