@@ -29,7 +29,7 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, Error> {
         budget: budget,
         strict_booleans: true,
         leading_zero_numbers_as_strings: true,
-        underscored_numbers_as_strings: true,
+        allow_numeric_underscores: false,
         duplicate_keys: DuplicateKeyPolicy::LastWins,
         merge_keys: MergeKeyPolicy::AsOrdinary,
         non_finite_float_policy: NonFiniteFloatPolicy::PassThrough,

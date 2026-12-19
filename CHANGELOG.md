@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-The rest of the review: what was read in the code and not measured then.
+The libraries at their new versions, and the rest of the review: what was read in the code
+and not measured then.
+
+- Libraries: `h3` 0.0.9 and `h3-quinn` 0.0.12, `brotli` 9, `jsonschema` 0.66, `serde-saphyr` 3,
+  `walkdir` 3, and the newest compatible versions of the rest. The tests of what YAML is read
+  as pass as they were (the parser's option for numbers with underscores was renamed: `1_000`
+  stays a string).
 
 Worth knowing:
 

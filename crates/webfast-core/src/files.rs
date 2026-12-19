@@ -965,9 +965,11 @@ fn scan(root: &Path, lenient: bool) -> anyhow::Result<(Found, usize)> {
             tracing::warn!(path = %entry.path().display(), "skipping a file whose name is not UTF-8");
             continue;
         };
-        let meta = match entry.metadata() {
+        // The standard library's own (walkdir 3 has a type of its own for it), of what a link
+        // points to, as the walk follows them.
+        let meta = match std::fs::metadata(entry.path()) {
             Ok(metadata) => Meta::of(&metadata),
-            Err(e) if lenient && e.io_error().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {
+            Err(e) if lenient && e.kind() == std::io::ErrorKind::NotFound => {
                 vanished += 1;
                 continue;
             }
