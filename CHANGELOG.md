@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.13 — 2026-12-19
 
 Eight places where one client could take the server's processor, memory or upstreams from the
 others, found by measuring: a request no longer has the server work out a delta, copy a file or
@@ -17,6 +17,11 @@ that was replaced.
 
 Worth knowing:
 
+- The modules are [webfast-modules 0.1.6](https://github.com/ops-pro/webfast-modules/releases/tag/v0.1.6):
+  the request filter no longer spends seconds of a processor on an upload's file name of
+  thousands of dots, or on thousands of small arguments with a rule's literal in each.
+  `upload.ext` gives a suffix of a file name to its first 64 bytes: a rule of your own that
+  matched further into a suffix of several extensions no longer does.
 - Compression dictionaries: a `dcz` delta is made in the background — one thread at a lower
   priority, one delta at a time, once per file and dictionary — and the requests that come before
   it is ready get the file as anyone does. Before, each of them waited for a compression of its
