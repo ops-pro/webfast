@@ -240,7 +240,7 @@ impl Source {
                 let work = async {
                     let response = local(request).await;
                     let (parts, body) = response.into_parts();
-                    let body = super::read_body(body, MAX_SPEC)
+                    let body = super::read_all(body, MAX_SPEC)
                         .await
                         .map_err(|v| anyhow!("{}: {}", v.reason, v.detail))?;
                     Ok::<_, anyhow::Error>((parts, body))

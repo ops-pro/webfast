@@ -51,7 +51,13 @@ pub fn client(dial_timeout: Duration, keepalive: Option<Duration>) -> HttpClient
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(dial_timeout));
     connector.set_nodelay(true);
+    // As the proxy's own connections (src/upstream_link.rs): an upstream that vanished is found
+    // by the probes, during a response and between two.
+    crate::sockets::keep_alive_of(&mut connector);
     let mut builder = Client::builder(TokioExecutor::new());
+    // With a timer the pool closes a connection when it has waited `keepalive`; without one, only
+    // when the next request to its upstream finds it.
+    builder.pool_timer(hyper_util::rt::TokioTimer::new());
     // Host is always in the headers sent (`ReverseProxy::upstream_headers`, and the cache's
     // requests reuse those): the client need not look for it and make one.
     builder.set_host(false);
@@ -76,6 +82,9 @@ pub struct ReverseProxy {
     pub header_up: Vec<HeaderOp>,
     pub header_down: Vec<HeaderOp>,
     pub response_header_timeout: Option<Duration>,
+    /// `read_timeout`: a response's body ends when the upstream sends nothing of it for this
+    /// long; `None`: it is waited for as long as the client waits.
+    pub read_timeout: Option<Duration>,
     /// For the connections of WebSocket handshakes (the pooled client has its own).
     pub dial_timeout: Duration,
     /// `stream_timeout`: a tunnel is closed this long after it opened; `None`: never.
@@ -669,6 +678,14 @@ impl ReverseProxy {
         self.send(server, out, None).await.map_err(|failed| failed.error)
     }
 
+    /// The response with its body under `read_timeout`, when that is set.
+    fn timed(&self, response: Response<Incoming>) -> Response<Incoming> {
+        match self.read_timeout {
+            Some(limit) => response.map(|body| body.timed(limit)),
+            None => response,
+        }
+    }
+
     /// One attempt: `out` to `server`, by the pooled client in plain HTTP/1.1 or over one of the
     /// proxy's own connections (TLS, HTTP/2, HTTP/3), up to the head of the answer.
     async fn send(
@@ -680,7 +697,8 @@ impl ReverseProxy {
         if let Some(links) = &self.links {
             let via = links.via(server.addr.port());
             if via != Via::Pooled {
-                return links.exchange(server, via, out, server_name).await;
+                let answered = links.exchange(server, via, out, server_name).await?;
+                return Ok(self.timed(answered));
             }
         }
         let mut target = http::uri::Parts::default();
@@ -693,7 +711,7 @@ impl ReverseProxy {
         *request.version_mut() = http::Version::HTTP_11;
         *request.headers_mut() = out.headers;
         match self.client.request(request).await {
-            Ok(response) => Ok(response.map(Incoming::Pooled)),
+            Ok(response) => Ok(self.timed(response.map(Incoming::Pooled))),
             Err(error) => Err(Failed {
                 connect: error.is_connect(),
                 fault: body_fault(&error),

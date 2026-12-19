@@ -1,5 +1,51 @@
 # Changelog
 
+## Unreleased
+
+The rest of the review: what was read in the code and not measured then.
+
+Worth knowing:
+
+- `reverse_proxy` over TLS: a handshake with an upstream has 10 s (`tls_timeout`; `0` for no
+  limit, as before and as in Caddy). An upstream that took the connection and said nothing held
+  the request for `response_header_timeout` (60 s), and with it every request waiting for the
+  HTTP/2 connection being made.
+- `transport http { read_timeout <d> }` loads, as in Caddy: a response whose body stops coming
+  for that long is ended and its connection closed. Unset, nothing changes.
+- Connections to upstreams have TCP keepalive probes, as tunnels had: an upstream that vanished
+  in the middle of a response is found after about 90 s, where the response was waited for as
+  long as the client waited.
+- A connection kept for the next request is closed when it has waited `keepalive`. Before, it
+  was closed by the next request to its upstream only: an upstream no request came for any more
+  kept its connections, in plain HTTP/1.1 and over TLS.
+- Web Bot Auth: what a signature covers is copied (as much as a request's head may hold) only
+  when an agent has a key of the signature's `keyid`. Before, for every signed request.
+- API firewall: a body it reads to check has a minute to come whole, then 408
+  (`request-body:slow`); one that came a byte at a time kept its buffer and its place for as
+  long as the client liked. A body over 64 KiB is checked on another thread, so the
+  connections of its own are served meanwhile.
+- `rate_limit`: with a zone full of keys none of which has rested, a new key no longer has its
+  whole shard walked under the lock: once, until the first of them rests.
+- HTTP/3: a response's body goes to the stream 256 KiB at a time, each piece under
+  `WEB_STALL_TIMEOUT`. Before, a whole frame of it had that long — 16 MiB of a file served from
+  memory, which a client slower than 4.5 Mbit/s never got.
+- HTTP/3: the request bodies the server has not read yet are bounded for a connection (8 MiB),
+  not only for a stream: 250 streams could hold 300 MB.
+- HTTP/1.1: a request's head is read into no more than `max_header_size` and a request line
+  need (82 KiB unless set), and refused with 431 as soon as it has outgrown that. Before, into
+  400 KiB, and looked at when it ended.
+- The log: the lines waiting for an output that is stuck are bounded in bytes too (64 MiB),
+  not only in number (65 536): lines of requests with a URI of 16 KiB were a gigabyte. The rest
+  is dropped and counted, as before.
+- A site file that cannot be opened or read, and a response that fails while it is compressed,
+  are said in the server's log once a second with the count of the others, not once for each.
+- Memory every thread wrote at every request is written less: the count of a site's route list
+  once for a chain, not at each of its steps; the mark that a variant was asked for only when
+  it is not set; the policy of the log read without a count of it for every line.
+- For code written against webfast-core: `proxy::ReverseProxy` has `read_timeout`;
+  `upstream_tls::Settings::timeout` keeps a zero (no limit) apart from unset;
+  `upstream_link::Incoming` has `Timed`.
+
 ## 0.1.13 — 2026-12-19
 
 Eight places where one client could take the server's processor, memory or upstreams from the

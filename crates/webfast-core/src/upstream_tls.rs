@@ -40,9 +40,15 @@ pub struct Settings {
     pub insecure: bool,
     /// `tls_except_ports`: upstreams on these ports are spoken to in plain HTTP.
     pub except_ports: Vec<u16>,
-    /// `tls_timeout`: a handshake at most this long (unset: the request's own timeouts bound it).
+    /// `tls_timeout`: a handshake at most this long. Unset: `HANDSHAKE`; zero: the request's own
+    /// timeouts bound it.
     pub timeout: Option<Duration>,
 }
+
+/// A handshake with an upstream without `tls_timeout`: Go's default for one. An upstream that takes
+/// the connection and says nothing would otherwise hold the request for `response_header_timeout`
+/// — and, where the connection is one the requests share (HTTP/2), all that wait for it.
+pub const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// TLS to the upstreams of one `reverse_proxy`.
 pub struct UpstreamTls {
@@ -140,7 +146,10 @@ impl UpstreamTls {
             quic,
             server_name,
             except_ports: settings.except_ports.clone(),
-            timeout: settings.timeout,
+            timeout: match settings.timeout {
+                None => Some(HANDSHAKE),
+                Some(limit) => Some(limit).filter(|limit| !limit.is_zero()),
+            },
         })
     }
 

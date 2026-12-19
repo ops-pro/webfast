@@ -327,7 +327,11 @@ impl Usage {
     }
 
     fn touch(&self) {
-        self.last.store(now_ms(), Ordering::Relaxed);
+        // Not written again within a millisecond: the requests of a shared connection all read it.
+        let now = now_ms();
+        if self.last.load(Ordering::Relaxed) != now {
+            self.last.store(now, Ordering::Relaxed);
+        }
     }
 }
 
@@ -392,6 +396,61 @@ struct Idle1 {
     since: u64,
 }
 
+/// The HTTP/1.1 connections a link keeps for its next requests.
+#[derive(Default)]
+struct Idles {
+    list: Mutex<Vec<Idle1>>,
+    /// A task closes those that have waited `keepalive` (`sweep`); set and taken off under the
+    /// list's lock.
+    swept: AtomicBool,
+}
+
+/// Where a connection over HTTP/1.1 is kept after its response, and for how long.
+#[derive(Clone)]
+struct Home {
+    idle: Arc<Idles>,
+    keep: Duration,
+}
+
+impl Home {
+    fn keep(&self, sender: http1::SendRequest<Body>) {
+        let mut list = locked(&self.idle.list);
+        list.push(Idle1 {
+            sender,
+            since: now_ms(),
+        });
+        if !self.idle.swept.swap(true, Ordering::Relaxed) {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn(sweep(Arc::downgrade(&self.idle), self.keep))),
+                Err(_) => self.idle.swept.store(false, Ordering::Relaxed),
+            }
+        }
+    }
+}
+
+/// Closes the kept connections of a link when they have waited `keep`, and ends when none is
+/// kept. Without it they were closed by the next request to the address only: an address no
+/// request came for any more kept its connections, and the upstream its end of them. It holds
+/// the list only while it looks: `Link::keeps` counts who holds it.
+async fn sweep(idle: Weak<Idles>, keep: Duration) {
+    let limit = keep.as_millis() as u64;
+    let mut wait = keep;
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(idle) = idle.upgrade() else {
+            return;
+        };
+        let mut list = locked(&idle.list);
+        let now = now_ms();
+        list.retain(|entry| !entry.sender.is_closed() && now.saturating_sub(entry.since) < limit);
+        let Some(oldest) = list.iter().map(|entry| entry.since).min() else {
+            idle.swept.store(false, Ordering::Relaxed);
+            return;
+        };
+        wait = Duration::from_millis((oldest + limit).saturating_sub(now).max(1));
+    }
+}
+
 /// The HTTP/2 connection the requests to an address share.
 #[derive(Clone)]
 struct Shared2 {
@@ -446,7 +505,7 @@ struct Shared3 {
 /// The connections to one address (src/upstreams.rs `Server`).
 #[derive(Default)]
 pub struct Link {
-    idle: Arc<Mutex<Vec<Idle1>>>,
+    idle: Arc<Idles>,
     /// The HTTP/2 connections, the oldest first: one, until it carries all it may.
     http2: Mutex<Vec<Kept2>>,
     /// How many requests the address took on a connection when its settings were last seen; 0
@@ -492,7 +551,7 @@ impl Link {
     fn keeps(&self, keepalive: Option<Duration>) -> bool {
         let now = now_ms();
         let fresh = |since: u64| keepalive.is_some_and(|keep| now.saturating_sub(since) < keep.as_millis() as u64);
-        let mut idle = locked(&self.idle);
+        let mut idle = locked(&self.idle.list);
         idle.retain(|entry| !entry.sender.is_closed() && fresh(entry.since));
         !idle.is_empty() || Arc::strong_count(&self.idle) > 1 || !self.open2().is_empty() || self.shared3().is_some()
     }
@@ -500,7 +559,7 @@ impl Link {
     /// A kept HTTP/1.1 connection that is ready for a request; those that have closed, or have
     /// waited past `keepalive`, are dropped on the way.
     fn idle1(&self, keepalive: Option<Duration>) -> Option<http1::SendRequest<Body>> {
-        let mut idle = locked(&self.idle);
+        let mut idle = locked(&self.idle.list);
         let now = now_ms();
         let mut i = idle.len();
         while i > 0 {
@@ -826,7 +885,10 @@ impl Links {
         let To { server, link, .. } = to;
         let scheme = if tls { Scheme::HTTPS } else { Scheme::HTTP };
         // Where a connection over HTTP/1.1 is kept after its response: nowhere without `keepalive`.
-        let home = self.keepalive.map(|_| link.idle.clone());
+        let home = self.keepalive.map(|keep| Home {
+            idle: link.idle.clone(),
+            keep,
+        });
         // A connection — one kept from before, or the shared one another request has just made —
         // may have closed, or be closing: the request then comes back unsent, or (without a
         // body) refused, and goes to the next connection, or to a new one.
@@ -913,6 +975,9 @@ impl Links {
             Err(_) => return Err(Failed::connect("connection timed out")),
         };
         let _ = tcp.set_nodelay(true);
+        // A response may be waited for, and a kept connection lie, with nothing sent: an upstream
+        // that vanished is found by the probes.
+        crate::sockets::keep_alive(&tcp);
         let streams = &to.link.streams2;
         if !tls {
             // h2c: HTTP/2 from the first byte.
@@ -1167,7 +1232,7 @@ impl Links {
     }
 }
 
-async fn send1(mut sender: http1::SendRequest<Body>, home: Option<Arc<Mutex<Vec<Idle1>>>>, out: Outgoing) -> Sent {
+async fn send1(mut sender: http1::SendRequest<Body>, home: Option<Home>, out: Outgoing) -> Sent {
     match sender.try_send_request(out.http1()).await {
         Ok(response) => Sent::Answered(response.map(|body| {
             Incoming::Kept(Kept {
@@ -1262,6 +1327,50 @@ pub enum Incoming {
         _held: (http2::SendRequest<Body>, InUse),
     },
     Http3(Box<Body3>),
+    /// Any of them under `read_timeout`.
+    Timed(Box<Timed>),
+}
+
+/// A response's body that must keep coming (`read_timeout`): with nothing from the upstream for
+/// `limit` it ends with an error, and the connection it came on is closed. The timer is set at
+/// each wait, not made anew.
+pub struct Timed {
+    inner: Incoming,
+    limit: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    /// The timer is set for the wait under way.
+    armed: bool,
+}
+
+impl Incoming {
+    /// The same body, ended when the upstream sends nothing of it for `limit`.
+    pub fn timed(self, limit: Duration) -> Incoming {
+        Incoming::Timed(Box::new(Timed {
+            inner: self,
+            limit,
+            // Not registered with the runtime until it is set and polled.
+            timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+            armed: false,
+        }))
+    }
+}
+
+impl Timed {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.inner).poll_frame(cx) {
+            self.armed = false;
+            return Poll::Ready(frame);
+        }
+        if !self.armed {
+            self.timer.as_mut().reset(tokio::time::Instant::now() + self.limit);
+            self.armed = true;
+        }
+        ready!(self.timer.as_mut().poll(cx));
+        self.armed = false;
+        Poll::Ready(Some(Err(
+            "the upstream sent nothing of its response for read_timeout".into()
+        )))
+    }
 }
 
 impl http_body::Body for Incoming {
@@ -1279,6 +1388,7 @@ impl http_body::Body for Incoming {
                 polled.map_err(Into::into)
             }
             Incoming::Http3(body) => body.poll(cx),
+            Incoming::Timed(timed) => timed.poll(cx),
         }
     }
 
@@ -1287,6 +1397,7 @@ impl http_body::Body for Incoming {
             Incoming::Pooled(body) | Incoming::Http2 { body, .. } => body.is_end_stream(),
             Incoming::Kept(kept) => kept.body.is_end_stream(),
             Incoming::Http3(body) => matches!(body.reading, Reading::Done),
+            Incoming::Timed(timed) => timed.inner.is_end_stream(),
         }
     }
 
@@ -1295,6 +1406,7 @@ impl http_body::Body for Incoming {
             Incoming::Pooled(body) | Incoming::Http2 { body, .. } => body.size_hint(),
             Incoming::Kept(kept) => kept.body.size_hint(),
             Incoming::Http3(_) => http_body::SizeHint::default(),
+            Incoming::Timed(timed) => timed.inner.size_hint(),
         }
     }
 }
@@ -1308,7 +1420,7 @@ pub struct Kept {
     /// Where it is kept then (`None`: nowhere). Held for the length of the response: the link of
     /// a name is not let go of while a connection of its carries one (`Link::keeps`) — the next
     /// name seen would otherwise have it dropped, and the connection closed for nothing.
-    home: Option<Arc<Mutex<Vec<Idle1>>>>,
+    home: Option<Home>,
     ended: bool,
 }
 
@@ -1323,19 +1435,13 @@ impl Drop for Kept {
         let Some(home) = self.home.take() else {
             return;
         };
-        let keep = move |sender: http1::SendRequest<Body>| {
-            locked(&home).push(Idle1 {
-                sender,
-                since: now_ms(),
-            });
-        };
         if sender.is_ready() {
-            keep(sender);
+            home.keep(sender);
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             // The connection has yet to see the response's end: kept once it has.
             runtime.spawn(async move {
                 if sender.ready().await.is_ok() {
-                    keep(sender);
+                    home.keep(sender);
                 }
             });
         }

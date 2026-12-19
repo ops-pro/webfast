@@ -243,6 +243,11 @@ async fn connection(
 /// The HTTP/3 code for a connection closed without error.
 const H3_NO_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x100);
 
+/// How much of a response's body is given to the stream at once, each such piece under the stall
+/// limit of its own: a client must take this much in `WEB_STALL_TIMEOUT` (30 s: 70 kbit/s), where
+/// it had to take a whole frame of the body, 16 MiB of a file from memory (4.5 Mbit/s).
+const PIECE: usize = 256 * 1024;
+
 /// A send under the stall limit: a client that takes nothing for that long loses the stream.
 async fn within<T, E: Into<BoxError>>(
     limits: &Limits,
@@ -347,9 +352,13 @@ async fn send_body(
 ) -> Result<(), BoxError> {
     while let Some(frame) = body.frame().await {
         match frame?.into_data() {
-            Ok(data) => {
-                if !data.is_empty() {
-                    within(limits, send.send_data(data)).await?;
+            Ok(mut data) => {
+                // A piece at a time, each under the stall limit: a file served from memory is
+                // one frame of megabytes here, and the limit is for a client that takes nothing,
+                // not for one that takes the megabytes slowly.
+                while !data.is_empty() {
+                    let piece = data.split_to(data.len().min(PIECE));
+                    within(limits, send.send_data(piece)).await?;
                 }
             }
             Err(frame) => {

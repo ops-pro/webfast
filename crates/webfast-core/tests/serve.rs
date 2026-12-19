@@ -1936,3 +1936,31 @@ async fn checks_bound_to_an_upstream_no_route_sends_to_stop_the_start() {
         "{err}"
     );
 }
+
+/// A head over HTTP/1.1 is refused when it has outgrown what `max_header_size` and a request
+/// line may take, not read on until it ends or fills hyper's 400 KiB.
+#[tokio::test]
+async fn a_head_that_grows_past_its_limit_is_refused_before_it_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let text = "{\n\tservers {\n\t\tmax_header_size 4KiB\n\t}\n}\n:0 {\n\trespond \"ok\"\n}\n";
+    let file = webfast_core::caddyfile::parse_str(text, Path::new("Caddyfile")).unwrap();
+    let running = server::start(webfast_core::load_parsed(&file, 1 << 20).unwrap())
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // 100 KiB of one header's value, and no end of it.
+    let begun = format!(
+        "GET / HTTP/1.1\r\nHost: example.test\r\nX-Big: {}",
+        "a".repeat(100 * 1024)
+    );
+    stream.write_all(begun.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut answer))
+        .await
+        .expect("the head is still being read")
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+    running.shutdown(Duration::from_secs(1)).await;
+}

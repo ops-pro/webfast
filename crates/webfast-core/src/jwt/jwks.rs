@@ -174,6 +174,15 @@ impl KeySet {
         if tried { Checked::BadSignature } else { Checked::NoKey }
     }
 
+    /// Whether a key with the thumbprint (or id) `keyid` is here: what `verify_thumbprint` would
+    /// try, or find out of its time.
+    #[cfg(feature = "bot-auth")]
+    pub(crate) fn names(&self, keyid: &str) -> bool {
+        self.keys
+            .iter()
+            .any(|key| key.thumbprint == keyid || key.kid.as_deref() == Some(keyid))
+    }
+
     /// Verifies `signature` over `input` with the key whose thumbprint (or id) is `keyid`, when
     /// it holds at `now`: with `alg` when the signature names one, else with any the key may
     /// sign with.

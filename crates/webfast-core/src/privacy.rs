@@ -662,12 +662,24 @@ pub fn install(policy: Policy) {
     POLICY.store(Some(Arc::new(policy)));
 }
 
-/// The policy in place.
-pub fn policy() -> Arc<Policy> {
-    static DEFAULT: OnceLock<Arc<Policy>> = OnceLock::new();
-    POLICY
-        .load_full()
-        .unwrap_or_else(|| Arc::clone(DEFAULT.get_or_init(|| Arc::new(Policy::default()))))
+/// The policy in place, for the making of one line: read without a count taken of it (every
+/// line of every thread would write the same memory), so not to be kept.
+pub fn policy() -> impl std::ops::Deref<Target = Policy> {
+    InPlace(POLICY.load())
+}
+
+struct InPlace(arc_swap::Guard<Option<Arc<Policy>>>);
+
+impl std::ops::Deref for InPlace {
+    type Target = Policy;
+
+    fn deref(&self) -> &Policy {
+        static DEFAULT: OnceLock<Policy> = OnceLock::new();
+        match &*self.0 {
+            Some(policy) => policy,
+            None => DEFAULT.get_or_init(Policy::default),
+        }
+    }
 }
 
 /// The query parameters a token may come in, as the JWT check is loaded now: secret in every log

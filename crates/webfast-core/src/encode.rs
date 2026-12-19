@@ -321,7 +321,10 @@ impl Encode {
                     Response::from_parts(parts, crate::body::full(bytes))
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "response body failed while compressing");
+                    static LOG: crate::upstreams::Sparse = crate::upstreams::Sparse::new();
+                    if let Some(more) = LOG.due() {
+                        tracing::warn!(error = %e, more, "response body failed while compressing");
+                    }
                     let mut response = Response::new(crate::body::empty());
                     *response.status_mut() = StatusCode::BAD_GATEWAY;
                     response

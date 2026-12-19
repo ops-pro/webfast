@@ -65,7 +65,8 @@ pub(super) struct Param {
 
 pub(super) struct RequestBody {
     pub required: bool,
-    pub media: Vec<Media>,
+    /// Shared: a large body is checked on another thread (src/apifw/mod.rs `check_body`).
+    pub media: Vec<std::sync::Arc<Media>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +112,8 @@ impl Media {
 
 impl RequestBody {
     /// The declaration for a media type: an exact one before a range, before `*/*`.
-    pub fn find(&self, media_type: &str) -> Option<&Media> {
-        let specificity = |m: &&Media| match m.range.as_str() {
+    pub fn find(&self, media_type: &str) -> Option<&std::sync::Arc<Media>> {
+        let specificity = |m: &&std::sync::Arc<Media>| match m.range.as_str() {
             "*/*" => 2,
             r if r.ends_with("/*") => 1,
             _ => 0,
@@ -328,12 +329,12 @@ fn request_body(doc: &Value, body: &Value, compiler: &dyn Fn(&Value) -> Result<V
             if format == BodyFormat::Unchecked {
                 tracing::info!(media_type = %media_type, "OpenAPI request body type not validated (its type and size are)");
             }
-            media.push(Media {
+            media.push(std::sync::Arc::new(Media {
                 range,
                 format,
                 validator,
                 fields,
-            });
+            }));
         }
     }
     Ok(RequestBody {

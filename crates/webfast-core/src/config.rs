@@ -2533,6 +2533,7 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
     let mut response_header_timeout = Some(DEFAULT_RESPONSE_HEADER_TIMEOUT);
     let mut stream_timeout: Option<Duration> = None;
     let mut stream_close_delay: Option<Duration> = None;
+    let mut read_timeout: Option<Duration> = None;
     let mut own_client = false;
     let duration = |sub: &Line| parse_duration(&one_arg(sub)?).map_err(|e| at_err(&sub.at, e));
     let number = |sub: &Line| -> Result<u32> {
@@ -2725,6 +2726,12 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
                             // `0` (Caddy's default) or `-1`: no limit.
                             response_header_timeout = Some(value).filter(|d| !d.is_zero());
                         }
+                        // The longest wait for the next bytes of a response's body; `0` (Caddy's
+                        // default, and ours): no limit.
+                        "read_timeout" => {
+                            let value = parse_duration(&one_arg(t)?).map_err(|e| at_err(&t.at, e))?;
+                            read_timeout = Some(value).filter(|d| !d.is_zero());
+                        }
                         "keepalive" => {
                             let value = one_arg(t)?;
                             keepalive = if value == "off" {
@@ -2837,7 +2844,8 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
                         }
                         "tls_timeout" => {
                             let value = parse_duration(&one_arg(t)?).map_err(|e| at_err(&t.at, e))?;
-                            tls.get_or_insert_default().timeout = Some(value).filter(|d| !d.is_zero());
+                            // `0`: no limit of its own (unset: 10 s, src/upstream_tls.rs).
+                            tls.get_or_insert_default().timeout = Some(value);
                         }
                         other => bail!(at_err(&t.at, format!("transport http: unsupported option {other:?}"))),
                     }
@@ -2986,6 +2994,7 @@ fn parse_reverse_proxy(line: &Line, start: usize, cx: &mut Cx) -> Result<Reverse
         dial_timeout,
         stream_timeout,
         stream_close_delay,
+        read_timeout,
         tls,
         tls_server_name,
         links,

@@ -219,9 +219,9 @@ impl BotAuth {
                     .headers
                     .get("x-forwarded-proto")
                     .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https")));
-        let verified = match self.read(parts, https, unix_now()) {
+        let verified = match self.read(parts, https, unix_now(), false) {
             Ok(Some(_)) if !secure => Err(Failure::Insecure),
-            Ok(Some(signed)) => self.verify(&signed, parts).await,
+            Ok(Some(signed)) => self.verify(signed, parts, https).await,
             // No signature with this tag: some other use of HTTP signatures, not ours to judge.
             Ok(None) => return,
             Err(failure) => Err(failure),
@@ -243,8 +243,16 @@ impl BotAuth {
     }
 
     /// The signature of the request with the tag, taken apart and its times checked, with the
-    /// base it signs. `Ok(None)`: the request has none with this tag.
-    fn read(&self, parts: &http::request::Parts, https: bool, now: u64) -> Result<Option<Signed>, Failure> {
+    /// base it signs — when a key of its `keyid` is known, or with `whole`: the base is a copy of
+    /// every header the signature covers, as much as a request's head may hold, and a signature
+    /// by a key nobody has is not worth one. `Ok(None)`: the request has none with this tag.
+    fn read(
+        &self,
+        parts: &http::request::Parts,
+        https: bool,
+        now: u64,
+        whole: bool,
+    ) -> Result<Option<Signed>, Failure> {
         let inputs = field(parts, &SIGNATURE_INPUT).ok_or(Failure::Malformed)?;
         let Some((label, input)) = members(&inputs)
             .into_iter()
@@ -281,7 +289,11 @@ impl BotAuth {
             .find(|(name, _)| *name == label)
             .and_then(|(_, value)| byte_sequence(value))
             .ok_or(Failure::Malformed)?;
-        let base = signature_base(parts, &input, https, agent.as_deref()).ok_or(Failure::Component)?;
+        let known = whole || self.agents.iter().any(|agent| agent.keys.current().names(keyid));
+        let base = match known {
+            true => Some(signature_base(parts, &input, https, agent.as_deref()).ok_or(Failure::Component)?),
+            false => None,
+        };
         Ok(Some(Signed {
             keyid: keyid.to_string(),
             alg: match input.alg.as_deref() {
@@ -296,21 +308,16 @@ impl BotAuth {
     }
 
     /// The agent whose key made the signature.
-    async fn verify(&self, signed: &Signed, parts: &http::request::Parts) -> Result<usize, Failure> {
-        let _ = parts;
+    async fn verify(&self, mut signed: Signed, parts: &http::request::Parts, https: bool) -> Result<usize, Failure> {
         let now = unix_now();
-        let check = |keys: &KeySet| {
-            keys.verify_thumbprint(
-                &signed.keyid,
-                signed.alg,
-                now,
-                signed.base.as_bytes(),
-                &signed.signature,
-            )
+        let check = |signed: &Signed, keys: &KeySet| match &signed.base {
+            Some(base) => keys.verify_thumbprint(&signed.keyid, signed.alg, now, base.as_bytes(), &signed.signature),
+            // No key of that id was known when the signature was read.
+            None => Checked::NoKey,
         };
         let mut unknown = true;
         for (index, agent) in self.agents.iter().enumerate() {
-            match check(&agent.keys.current()) {
+            match check(&signed, &agent.keys.current()) {
                 Checked::Valid => return Ok(index),
                 Checked::BadSignature => unknown = false,
                 Checked::NoKey => {}
@@ -321,7 +328,7 @@ impl BotAuth {
         }
         // A key not known of an agent that is: it may have a new one. Its directory is read
         // again (not more often than the keys' own limit allows), and the check made once more.
-        if let Some(host) = &signed.agent_host
+        if let Some(host) = signed.agent_host.clone()
             && let Some((index, agent)) = self
                 .agents
                 .iter()
@@ -329,7 +336,15 @@ impl BotAuth {
                 .find(|(_, a)| a.host.as_deref() == Some(host.as_str()))
             && agent.keys.read_again().await
         {
-            return match check(&agent.keys.current()) {
+            // The base was left unmade for a key nobody had: made now that the keys are new.
+            if signed.base.is_none() {
+                signed = match self.read(parts, https, now, true) {
+                    Ok(Some(whole)) => whole,
+                    Ok(None) => return Err(Failure::Malformed),
+                    Err(failure) => return Err(failure),
+                };
+            }
+            return match check(&signed, &agent.keys.current()) {
                 Checked::Valid => Ok(index),
                 Checked::BadSignature => Err(Failure::BadSignature),
                 Checked::NoKey => Err(Failure::UnknownKey),
@@ -390,7 +405,8 @@ fn agent(name: &str, config: &AgentConfig, base: &Path) -> Result<Agent> {
 struct Signed {
     keyid: String,
     alg: Option<Alg>,
-    base: String,
+    /// What is signed; `None`: not made, no key of `keyid` being known (`BotAuth::read`).
+    base: Option<String>,
     signature: Vec<u8>,
     agent_host: Option<String>,
 }

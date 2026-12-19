@@ -385,3 +385,37 @@ fn what_the_file_may_say() {
         assert!(error.contains(says), "{text}: {error}");
     }
 }
+
+#[test]
+fn the_base_is_made_for_a_key_that_is_known_only() {
+    // RFC 8037 A.1's public key.
+    let yaml = "agents:\n  crawler:\n    jwks: '{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}'\n";
+    let bots = BotAuth::from_yaml(yaml, Path::new(".")).unwrap();
+    let now = unix_now();
+    let request = |keyid: &str| {
+        let input = format!(
+            "sig1=(\"@authority\" \"x-large\");created={now};expires={};keyid=\"{keyid}\";tag=\"web-bot-auth\"",
+            now + 60
+        );
+        let (parts, ()) = http::Request::builder()
+            .uri("/")
+            .header("host", "example.test")
+            .header("x-large", "v".repeat(8000))
+            .header("signature-input", input)
+            .header("signature", "sig1=:AAAA:")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+    };
+    let read = |keyid: &str, whole: bool| bots.read(&request(keyid), true, now, whole).unwrap().unwrap();
+    // A key the agents have: the base, with the header the signature covers.
+    let known = read("k", false);
+    assert!(known.base.is_some_and(|base| base.len() > 8000));
+    // A key nobody has: read, its times checked, and no copy of what it covers.
+    let unknown = read("nobody", false);
+    assert_eq!(unknown.keyid, "nobody");
+    assert!(unknown.base.is_none());
+    // Unless asked for (the keys have just been read again).
+    assert!(read("nobody", true).base.is_some());
+}

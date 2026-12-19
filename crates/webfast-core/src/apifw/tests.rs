@@ -812,3 +812,53 @@ fn a_body_without_a_schema_is_checked_for_its_format_alone() {
     assert!(validate_body(&media(BodyFormat::Form), &body(b"a=1&b=2")).is_ok());
     assert!(validate_body(&media(BodyFormat::Unchecked), &body(b"\xff")).is_ok());
 }
+
+/// A body past `CHECKED_INLINE` is checked on another thread: the same answers.
+#[tokio::test]
+async fn a_large_body_is_checked_as_a_small_one() {
+    let fw = firewall("");
+    let json = [("content-type", "application/json"), BEARER];
+    let note = "n".repeat(2 * CHECKED_INLINE);
+    let order = format!(r#"{{"name":"pen","qty":2,"note":"{note}"}}"#);
+    assert_eq!(run(&fw, "POST", "/api/orders", &json, &order).await, Ok(order.clone()));
+    let refused = format!(r#"{{"name":"pen","qty":0,"note":"{note}"}}"#);
+    assert_eq!(
+        reason(&fw, "POST", "/api/orders", &json, &refused).await,
+        "request-body:application/json"
+    );
+    let cut = &order[..order.len() - 1];
+    assert_eq!(
+        reason(&fw, "POST", "/api/orders", &json, cut).await,
+        "request-body:application/json"
+    );
+}
+
+/// A body to check that does not come whole in its time is given up: 408.
+#[tokio::test]
+async fn a_body_that_comes_too_slowly_is_given_up() {
+    /// Its first bytes, then nothing, without ending.
+    struct Begun(bool);
+    impl http_body::Body for Begun {
+        type Data = Bytes;
+        type Error = crate::body::BoxError;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, Self::Error>>> {
+            if std::mem::replace(&mut self.0, true) {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from_static(b"{\"name\":")))))
+        }
+    }
+    let started = std::time::Instant::now();
+    let slow = read_body(crate::body::boxed(Begun(false)), 1 << 20, Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert_eq!(slow.reason, "request-body:slow");
+    assert_eq!(slow.status, Some(StatusCode::REQUEST_TIMEOUT));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // One that comes whole is read as before.
+    let whole = read_body(crate::body::full("{}".to_string()), 1 << 20, Duration::from_millis(100)).await;
+    assert_eq!(whole.ok(), Some(Bytes::from_static(b"{}")));
+}

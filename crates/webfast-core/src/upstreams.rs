@@ -332,6 +332,13 @@ pub struct Sparse {
 impl Sparse {
     const EVERY: u64 = 1000;
 
+    pub const fn new() -> Sparse {
+        Sparse {
+            said: AtomicU64::new(0),
+            held: AtomicU32::new(0),
+        }
+    }
+
     /// Whether to say the line now, and for how many before it that were not said.
     pub fn due(&self) -> Option<u32> {
         self.due_at(now_ms())

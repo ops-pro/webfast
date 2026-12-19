@@ -21,7 +21,7 @@
 //! - whether a request is under an API is decided on the path as the server's matchers see it
 //!   (decoded, cleaned, case-insensitive), so `/API/x` or `/x/../api/y` cannot slip past it;
 //! - compressed request bodies are refused (415) rather than inflated; bodies over
-//!   `max_body_size` get 413;
+//!   `max_body_size` get 413, and one that is checked has a minute to come whole (408);
 //! - nothing fails open: a body type that is declared but not looked into (multipart, binary) is
 //!   still checked for its type and size, one that is not declared is a violation.
 //!
@@ -813,18 +813,48 @@ impl Api {
             }
             return (Ok(()), crate::body::boxed(limited));
         }
-        let bytes = match read_body(body, self.max_body).await {
+        let bytes = match read_body(body, self.max_body, BODY_TIME).await {
             Ok(bytes) => bytes,
             Err(violation) => return (Err(violation), crate::body::empty()),
         };
-        let outcome = validate_body(media, &bytes);
+        // A small body is checked where it is; a large one on a thread that may block, so that
+        // the other connections of this one are served meanwhile.
+        let outcome = if bytes.len() <= CHECKED_INLINE {
+            validate_body(media, &bytes)
+        } else {
+            let (media, checked) = (media.clone(), bytes.clone());
+            tokio::task::spawn_blocking(move || validate_body(&media, &checked))
+                .await
+                .unwrap_or_else(|_| Err(Violation::new("request-body:unchecked", "the check did not end")))
+        };
         (outcome, crate::body::full(bytes))
+    }
+}
+
+/// A body is checked on the thread of its connection up to this size: a few hundred microseconds
+/// of parsing and validation. A megabyte, what `max_body_size` lets in unless set, takes
+/// milliseconds, during which that thread's other connections would wait.
+const CHECKED_INLINE: usize = 64 * 1024;
+
+/// A body to check is read whole first, and has this long to come. `WEB_STALL_TIMEOUT` ends one
+/// that stops; one that comes a byte at a time held its buffer, and its place, for as long as
+/// the client liked.
+const BODY_TIME: Duration = Duration::from_secs(60);
+
+/// The whole body, at most `max` bytes, within `time` (408 past it).
+async fn read_body(body: Body, max: usize, time: Duration) -> std::result::Result<Bytes, Violation> {
+    match tokio::time::timeout(time, read_all(body, max)).await {
+        Ok(read) => read,
+        Err(_) => Err(
+            Violation::new("request-body:slow", "not whole within the time a body has")
+                .with_status(StatusCode::REQUEST_TIMEOUT),
+        ),
     }
 }
 
 /// The whole body, at most `max` bytes (frame by frame: no adapter whose error conversions would
 /// keep the request's future from being `Send`).
-async fn read_body(mut body: Body, max: usize) -> std::result::Result<Bytes, Violation> {
+async fn read_all(mut body: Body, max: usize) -> std::result::Result<Bytes, Violation> {
     let too_large =
         || Violation::new("request-body:too-large", "over max_body_size").with_status(StatusCode::PAYLOAD_TOO_LARGE);
     let hint = http_body::Body::size_hint(&body);

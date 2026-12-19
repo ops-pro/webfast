@@ -440,7 +440,10 @@ async fn serve_disk(
         Ok(Ok(opened)) => opened,
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return ctx.fail(StatusCode::NOT_FOUND, None),
         Ok(Err(e)) => {
-            tracing::warn!(path = %path.display(), error = %e, "cannot open a site file");
+            static LOG: crate::upstreams::Sparse = crate::upstreams::Sparse::new();
+            if let Some(more) = LOG.due() {
+                tracing::warn!(path = %path.display(), error = %e, more, "cannot open a site file");
+            }
             return ctx.fail(StatusCode::INTERNAL_SERVER_ERROR, None);
         }
         Err(_) => return ctx.fail(StatusCode::INTERNAL_SERVER_ERROR, None),
@@ -523,7 +526,10 @@ async fn serve_disk(
         if start > 0 {
             use std::io::Seek;
             if let Err(e) = file.seek(std::io::SeekFrom::Start(start)) {
-                tracing::warn!(path = %path.display(), error = %e, "cannot read a site file");
+                static LOG: crate::upstreams::Sparse = crate::upstreams::Sparse::new();
+                if let Some(more) = LOG.due() {
+                    tracing::warn!(path = %path.display(), error = %e, more, "cannot read a site file");
+                }
                 return ctx.fail(StatusCode::INTERNAL_SERVER_ERROR, None);
             }
         }

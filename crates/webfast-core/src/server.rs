@@ -1299,6 +1299,10 @@ async fn start_server(server: ServerConfig, running: &mut Running, hooks: &'stat
         quic_config.max_incoming(4096).incoming_buffer_size_total(32 << 20);
         if let Some(transport) = Arc::get_mut(&mut quic_config.transport) {
             transport.max_concurrent_bidi_streams(250u32.into());
+            // Request bodies the server has not read yet, on all the streams of a connection:
+            // quinn bounds a stream (1.25 MB) and not the connection, which with 250 streams is
+            // 300 MB a client may have held for it.
+            transport.receive_window(QUIC_RECEIVE_WINDOW.into());
             transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("small duration")));
         }
         let endpoint = bind_quic(bound_port, quic_config)?;
@@ -1404,6 +1408,13 @@ struct Builders {
     h2: auto::Builder<StreamTasks>,
 }
 
+/// Request bodies not read yet, for all the streams of an HTTP/3 connection.
+const QUIC_RECEIVE_WINDOW: u32 = 8 << 20;
+
+/// What a request line may take of the HTTP/1.1 read buffer beyond the header fields: a target
+/// is 65 534 bytes at the most (the `http` crate's bound).
+const REQUEST_LINE: usize = 66 * 1024;
+
 impl Builders {
     fn new(limits: &Limits) -> Builders {
         // The tasks of the HTTP/2 streams run under the stall limit (src/guard.rs).
@@ -1412,6 +1423,12 @@ impl Builders {
         // hyper needs no timer for HTTP/1 at all): the connection's `Activity` bounds the heads
         // instead, with one timer per connection (src/guard.rs).
         builder.http1().header_read_timeout(None);
+        // A head is read into a buffer that grows to hyper's 400 KiB before anything looks at
+        // it; no more than a head within `max_header_size` needs, here (hyper answers 431 past
+        // it, and 8 KiB is the least it takes).
+        builder
+            .http1()
+            .max_buf_size((limits.max_header + REQUEST_LINE).clamp(8192, 400 * 1024));
         builder
             .http2()
             .timer(TokioTimer::new())

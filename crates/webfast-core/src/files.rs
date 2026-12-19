@@ -256,7 +256,11 @@ impl FileEntry {
 
     /// Marks a variant as asked for, for the eviction (src/variants.rs); nothing for a file.
     pub fn touch(&self) {
-        if let Some(touched) = &self.touched {
+        // Written once between two looks of the eviction, not at every request: the flag is
+        // memory every thread serving the variant reads.
+        if let Some(touched) = &self.touched
+            && !touched.load(Ordering::Relaxed)
+        {
             touched.store(true, Ordering::Relaxed);
         }
     }

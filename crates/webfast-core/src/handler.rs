@@ -1117,8 +1117,9 @@ impl Next {
     /// Runs the chain on the request. The outermost call: every recursive one goes through `run`,
     /// so this future is awaited in place, in the connection's own task, without a box of its own.
     pub async fn walk(mut self, mut ctx: Ctx) -> Response<Body> {
+        // Taken once for a list, not at every step: its count is memory every thread writes.
+        let mut list = self.list.clone();
         loop {
-            let list = self.list.clone();
             let mut found = None;
             while self.index < list.len() {
                 let route = &list[self.index];
@@ -1133,6 +1134,7 @@ impl Next {
                 match self.outer.take() {
                     Some(outer) => {
                         self = Arc::unwrap_or_clone(outer);
+                        list = self.list.clone();
                         continue;
                     }
                     None => {
@@ -1153,6 +1155,7 @@ impl Next {
                 Handler::Subroute(inner) => {
                     let outer = std::mem::replace(&mut self, Next::start(inner.clone()));
                     self.outer = Some(Arc::new(outer));
+                    list = self.list.clone();
                     continue;
                 }
                 Handler::Header {

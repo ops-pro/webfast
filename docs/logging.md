@@ -23,7 +23,7 @@ saying only *what happened* and *what each value is*, never where it goes or wha
 What the server writes today, and where it falls short:
 
 - **The writing is already off the request path, and stays.** A line is queued with `try_send`
-  on a bounded queue (`accesslog::Writer`, 65 536 lines) and written in batches by one
+  on a bounded queue (`accesslog::Writer`, 65 536 lines and 64 MiB) and written in batches by one
   `log-writer` thread per output (`WEB_LOG_FLUSH_MS`); a full queue drops the line and counts it,
   so no request ever waits for a disk or a pipe. The access log's line is made when the response
   body has gone (`accesslog::Logged::finish`). What remains on the request's thread is making the

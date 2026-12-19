@@ -564,7 +564,8 @@ reverse_proxy app-1:8080 app-2:8080 app-3:8080 {
 | `transport http { tls_client_auth <cert> <key> }` | the certificate shown to the upstream (mutual TLS) |
 | `transport http { tls_insecure_skip_verify }` | the upstream's certificate is not verified at all: for a test, not for production |
 | `transport http { tls_except_ports <port…> }` | upstreams on these ports are spoken to in plain HTTP though the proxy has TLS |
-| `transport http { tls_timeout <d> }` | a handshake at most this long (unset: `dial_timeout` bounds the connection, `response_header_timeout` the whole request) |
+| `transport http { tls_timeout <d> }` | a handshake at most this long: 10 s unless set (Caddy: no limit; `0` restores that, and `response_header_timeout` then bounds the whole request). An upstream that takes the connection and says nothing fails the requests that waited for that connection after this long |
+| `transport http { read_timeout <d> }` | a response's body ends, and its connection is closed, when the upstream sends nothing of it for this long. Unset or `0`, as in Caddy: no limit, since a stream of events may be silent for as long as it likes (`response_header_timeout` bounds the wait for the head) |
 | `transport http { resolvers <ip…> }`                   | the nameservers for this proxy's names (unset: `/etc/resolv.conf`)                                                                                                                                                                                                                                            |
 
 The hashes are rendezvous hashes: a key stays on its server while that server is up, and only the
@@ -734,7 +735,10 @@ reverse_proxy https://app.internal {
   room, and the others close when they have carried nothing for `keepalive`. Over HTTP/3 the
   requests past the upstream's limit wait for one to end. Over HTTP/1.1 a connection carries one
   request at a time and is kept for the next. `keepalive` (2 minutes) is how long a connection
-  with no request is kept; `keepalive off` makes a connection for every request.
+  with no request is kept, and it is closed when that has passed, whether or not another request
+  comes; `keepalive off` makes a connection for every request. Every connection to an upstream
+  has TCP keepalive probes: an upstream that vanished is found after about 90 s of silence,
+  during a response too.
 - **The host of a request** is its `:authority` over HTTP/2 and HTTP/3: what Host would be over
   HTTP/1.1 — the upstream as written over TLS, the client's without it, or what `header_up Host`
   sets.
@@ -753,7 +757,7 @@ Caddy's directive has more. What is read, what is meant to come, and what is not
 
 | Read                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `to` and inline upstreams (`host:port`, `http://host:port`, `https://host[:port]`, `h2c://host:port`, `:port`, `host`); every `lb_policy`; `fallback` of `query`, `header` and `cookie`; `lb_retries`, `lb_try_duration`, `lb_try_interval`; `fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`; `header_up`, `header_down`; `flush_interval` (always streaming); `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions 1.1 2 h2c 3, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth <cert> <key>, tls_insecure_skip_verify, tls_except_ports, tls_timeout }`; WebSocket (over HTTP/1.1 and HTTP/2), `stream_timeout`, `stream_close_delay`; `request_body` |
+| `to` and inline upstreams (`host:port`, `http://host:port`, `https://host[:port]`, `h2c://host:port`, `:port`, `host`); every `lb_policy`; `fallback` of `query`, `header` and `cookie`; `lb_retries`, `lb_try_duration`, `lb_try_interval`; `fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`; `header_up`, `header_down`; `flush_interval` (always streaming); `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions 1.1 2 h2c 3, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth <cert> <key>, tls_insecure_skip_verify, tls_except_ports, tls_timeout, read_timeout }`; WebSocket (over HTTP/1.1 and HTTP/2), `stream_timeout`, `stream_close_delay`; `request_body` |
 
 | Meant to come                                                                                                                                                                                                                                                                       |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1055,8 +1059,9 @@ apis:
   and cookie parameters and its body as the spec says, and the credentials its `security` asks
   for present (presence only: the JWT module verifies tokens). In `block` a violation answers 403
   with an empty body (`reason_header: true` adds `apifw-validation-status`); in `log_only` it is
-  written to the event log and the request goes on. A body over `max_body_size` gets 413 and a
-  compressed one 415, in any mode. A query string or form body of more than 1000 pairs is a
+  written to the event log and the request goes on. A body over `max_body_size` gets 413, a
+  compressed one 415, and one that is read to be checked and has not come whole in a minute 408,
+  in any mode. A query string or form body of more than 1000 pairs is a
   violation (`request-query:too-many`, or the body's reason): it is not read further.
 - The spec is compiled once: a trie of path segments to operations, typed readers for the
   parameters, JSON Schema 2020-12 validators (OpenAPI 3.0 schemas converted: `nullable`, boolean
@@ -1181,7 +1186,8 @@ Those an answer shows are checked by `compat/`:
 - `text/event-stream` is never compressed, nor a response with `Incremental: ?1` (RFC 10036; Caddy
   compresses it frame by frame). Responses are always streamed as they come.
 - Limits Caddy does not have (docs/operations.md, Limits): `response_header_timeout` 60 s by
-  default (`0` restores Caddy's none), 408 for a request body the client stops sending, at most 64
+  default (`0` restores Caddy's none), 10 s for a TLS handshake with an upstream (`tls_timeout`),
+  408 for a request body the client stops sending, at most 64
   non-overlapping ranges, redirect targets kept on the site, client identity headers
   (`X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, …) dropped from untrusted peers.
 - A WebSocket tunnel keeps the place of the connection it came from, so it counts against the

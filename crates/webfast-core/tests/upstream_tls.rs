@@ -1134,3 +1134,121 @@ async fn a_websocket_handshake_asks_for_the_request_s_name_too() {
     assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
     running.shutdown(Duration::from_secs(1)).await;
 }
+
+// ---- connections nobody uses, and responses that stop coming ----
+
+/// An upstream, over TLS or without, that answers `/` whole and keeps the connection; of `/half`
+/// it sends the head and half of the body, and nothing more. `closed` counts the connections the
+/// proxy has closed.
+async fn upstream_watched(tls: Option<Arc<rustls::ServerConfig>>) -> (SocketAddr, tokio::sync::watch::Receiver<usize>) {
+    async fn serve(mut stream: impl AsyncRead + tokio::io::AsyncWrite + Unpin) {
+        while let Some(head) = read_head(&mut stream).await {
+            let answer = if head.starts_with("GET /half") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf="
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole"
+            };
+            if stream.write_all(answer.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (closed, seen) = tokio::sync::watch::channel(0usize);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (tls, closed) = (tls.clone(), closed.clone());
+            tokio::spawn(async move {
+                match tls {
+                    Some(config) => {
+                        if let Ok(stream) = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await {
+                            serve(stream).await;
+                        }
+                    }
+                    None => serve(tcp).await,
+                }
+                closed.send_modify(|closed| *closed += 1);
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn a_kept_connection_is_closed_when_it_has_waited_keepalive() {
+    let pki = Pki::new();
+    // The pooled client's (plain HTTP/1.1) and a link's own (over TLS): each closes the
+    // connection it keeps when `keepalive` has passed, with no request coming to find it.
+    for tls in [false, true] {
+        let (addr, mut closed) = upstream_watched(tls.then(|| pki.server.clone())).await;
+        let text = if tls {
+            proxying(&format!("https://{addr}"), &trusting(&pki, "\t\t\tkeepalive 300ms\n"))
+        } else {
+            proxying(&addr.to_string(), "\t\ttransport http {\n\t\t\tkeepalive 300ms\n\t\t}")
+        };
+        let (running, port) = start(&text).await;
+        assert_eq!(get(port, "/").await, (200, "whole".to_string()), "tls: {tls}");
+        assert_eq!(*closed.borrow(), 0, "kept for the next request (tls: {tls})");
+        tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|&closed| closed == 1))
+            .await
+            .unwrap_or_else(|_| panic!("the connection nobody uses is still open (tls: {tls})"))
+            .unwrap();
+        running.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn read_timeout_ends_a_response_that_stops_coming() {
+    let pki = Pki::new();
+    for tls in [false, true] {
+        let (addr, mut closed) = upstream_watched(tls.then(|| pki.server.clone())).await;
+        let text = if tls {
+            proxying(
+                &format!("https://{addr}"),
+                &trusting(&pki, "\t\t\tread_timeout 300ms\n"),
+            )
+        } else {
+            proxying(
+                &addr.to_string(),
+                "\t\ttransport http {\n\t\t\tread_timeout 300ms\n\t\t}",
+            )
+        };
+        let (running, port) = start(&text).await;
+        // A response that comes whole is not touched.
+        assert_eq!(get(port, "/").await, (200, "whole".to_string()), "tls: {tls}");
+        // One that stops: the client has what came, then its connection is closed, and so is
+        // the upstream's.
+        let started = std::time::Instant::now();
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), get(port, "/half"))
+            .await
+            .unwrap_or_else(|_| panic!("the response that stopped is still waited for (tls: {tls})"));
+        assert_eq!((status, body.as_str()), (200, "half="), "tls: {tls}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "{:?}",
+            started.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|&closed| closed >= 1))
+            .await
+            .unwrap_or_else(|_| panic!("the upstream's connection is still open (tls: {tls})"))
+            .unwrap();
+        running.shutdown(Duration::from_secs(1)).await;
+    }
+}
+
+#[test]
+fn a_handshake_with_an_upstream_has_ten_seconds_unless_told() {
+    let pki = Pki::new();
+    let timeout = |more: &str| {
+        let config = try_load(&proxying("https://10.0.0.5:8443", &trusting(&pki, more))).unwrap();
+        let proxies = config.proxies();
+        (proxies[0].tls.as_ref().unwrap().timeout(), proxies[0].read_timeout)
+    };
+    assert_eq!(timeout(""), (Some(Duration::from_secs(10)), None));
+    assert_eq!(timeout("\t\t\ttls_timeout 5s\n").0, Some(Duration::from_secs(5)));
+    // `0`: no limit of the handshake's own, as before.
+    assert_eq!(timeout("\t\t\ttls_timeout 0\n").0, None);
+    assert_eq!(timeout("\t\t\tread_timeout 30s\n").1, Some(Duration::from_secs(30)));
+    assert_eq!(timeout("\t\t\tread_timeout 0\n").1, None);
+}

@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,6 +74,10 @@ pub struct RequestInfo {
 /// How many lines may wait for a writer thread.
 const QUEUE_LINES: usize = 65_536;
 
+/// How many bytes of lines may: a line is some 400 bytes, and one with a URI of 16 KiB is 16 KiB
+/// — as many lines of those behind an output that is stuck were a gigabyte.
+const QUEUE_BYTES: usize = 64 << 20;
+
 /// How often the writer threads wake up: `WEB_LOG_FLUSH_MS` (1–10 000), 10 ms by default (larger
 /// batches showed in the p99 latency).
 fn batch_interval() -> Duration {
@@ -93,15 +97,29 @@ enum Message {
 /// The queue of one output's writer thread.
 pub(crate) struct Writer {
     queue: SyncSender<Message>,
+    /// The bytes of the lines in the queue.
+    waiting: std::sync::Arc<AtomicUsize>,
     dropped: AtomicU64,
 }
 
 impl Writer {
-    /// Queues `line` (newline included); dropped and counted when the queue is full (the output
-    /// is stuck), so that no request waits on it.
+    /// Queues `line` (newline included); dropped and counted when the queue is full, in lines
+    /// or in bytes (the output is stuck), so that no request waits on it.
     pub(crate) fn write(&self, line: String) {
-        if let Err(TrySendError::Full(_)) = self.queue.try_send(Message::Line(line)) {
+        let size = line.len();
+        if self.waiting.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES {
+            self.waiting.fetch_sub(size, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.queue.try_send(Message::Line(line)) {
+            Ok(()) => {}
+            Err(refused) => {
+                self.waiting.fetch_sub(size, Ordering::Relaxed);
+                if matches!(refused, TrySendError::Full(_)) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -136,15 +154,18 @@ pub(crate) fn writer(output: Output) -> Option<&'static Writer> {
 
 fn start_writer(output: Output) -> Writer {
     let (queue, receiver) = sync_channel(QUEUE_LINES);
+    let waiting = std::sync::Arc::new(AtomicUsize::new(0));
+    let taken = waiting.clone();
     std::thread::Builder::new()
         .name("log-writer".into())
-        .spawn(move || write_batches(output, receiver))
+        .spawn(move || write_batches(output, receiver, &taken))
         .expect("a log writer thread");
     if let Ok(mut started) = STARTED.lock() {
         started.push(output);
     }
     Writer {
         queue,
+        waiting,
         dropped: AtomicU64::new(0),
     }
 }
@@ -187,7 +208,7 @@ fn append(path: &Path, open: &mut OpenFile, bytes: &[u8]) -> std::io::Result<()>
     file.write_all(bytes)
 }
 
-fn write_batches(output: Output, receiver: Receiver<Message>) {
+fn write_batches(output: Output, receiver: Receiver<Message>, waiting: &AtomicUsize) {
     let mut batch: Vec<u8> = Vec::with_capacity(64 * 1024);
     let interval = batch_interval();
     let mut file: OpenFile = None;
@@ -199,7 +220,10 @@ fn write_batches(output: Output, receiver: Receiver<Message>) {
         let mut closed = false;
         loop {
             match receiver.try_recv() {
-                Ok(Message::Line(line)) => batch.extend_from_slice(line.as_bytes()),
+                Ok(Message::Line(line)) => {
+                    waiting.fetch_sub(line.len(), Ordering::Relaxed);
+                    batch.extend_from_slice(line.as_bytes());
+                }
                 Ok(Message::Flush(ack)) => acks.push(ack),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -483,6 +507,26 @@ impl Drop for Logged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queue_is_bounded_in_bytes_as_in_lines() {
+        // No thread takes from it: the output is stuck.
+        let (queue, _receiver) = sync_channel(QUEUE_LINES);
+        let writer = Writer {
+            queue,
+            waiting: std::sync::Arc::new(AtomicUsize::new(0)),
+            dropped: AtomicU64::new(0),
+        };
+        let line = "x".repeat(1 << 20);
+        for _ in 0..100 {
+            writer.write(line.clone());
+        }
+        assert_eq!(writer.waiting.load(Ordering::Relaxed), QUEUE_BYTES);
+        assert_eq!(writer.dropped.load(Ordering::Relaxed), 100 - 64);
+        // A short line has no room either, and is counted.
+        writer.write("y\n".to_string());
+        assert_eq!(writer.dropped.load(Ordering::Relaxed), 100 - 64 + 1);
+    }
 
     /// The values of the parameters a token may come in (the JWT check's) are hidden in both
     /// formats, by the name as the server reads it, every time the parameter is given; the rest of

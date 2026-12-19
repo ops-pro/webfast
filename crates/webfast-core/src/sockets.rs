@@ -90,6 +90,15 @@ pub fn keep_alive(stream: &tokio::net::TcpStream) {
     let _ = socket.set_tcp_user_timeout(Some(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES));
 }
 
+/// The same for the connections a pooled client makes (src/proxy.rs).
+pub fn keep_alive_of(connector: &mut hyper_util::client::legacy::connect::HttpConnector) {
+    connector.set_keepalive(Some(KEEPALIVE_IDLE));
+    connector.set_keepalive_interval(Some(KEEPALIVE_INTERVAL));
+    connector.set_keepalive_retries(Some(KEEPALIVE_PROBES));
+    #[cfg(target_os = "linux")]
+    connector.set_tcp_user_timeout(Some(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES));
+}
+
 /// The congestion control a socket uses (Linux), for the startup log.
 pub fn congestion_of(listener: &tokio::net::TcpListener) -> Option<String> {
     #[cfg(target_os = "linux")]

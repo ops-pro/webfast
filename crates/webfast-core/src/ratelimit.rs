@@ -212,6 +212,10 @@ struct ZoneState {
     hasher: ahash::RandomState,
     /// Key hash → the time (`now_nanos`) at which the key is fully rested.
     shards: Vec<Shard<u64>>,
+    /// For each shard, the time before which none of its keys is rested, as the last look
+    /// through a full shard found (0: not looked through): a new key does not have a full
+    /// shard looked through again before that.
+    none_rested_before: Vec<AtomicU64>,
     /// Since the last summary: requests limited, and up to a few of their keys (with `log_key`).
     limited: AtomicU64,
     keys_seen: Mutex<Vec<String>>,
@@ -345,6 +349,7 @@ impl Zone {
             ipv6_prefix: spec.ipv6_prefix,
             hasher: ahash::RandomState::new(),
             shards: shards(),
+            none_rested_before: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
             limited: AtomicU64::new(0),
             keys_seen: Mutex::new(Vec::new()),
             log_key: options.log_key,
@@ -432,13 +437,33 @@ impl ZoneState {
     /// One request of the key at `now`: `None` when it may pass (and is counted), otherwise how
     /// many nanoseconds until it may.
     fn take(&self, hash: u64, now: u64) -> Option<u64> {
-        let mut shard = self.shards[(hash as usize) % SHARDS].lock();
-        let full = shard.len() >= MAX_KEYS.load(Ordering::Relaxed) / SHARDS;
-        if full && !shard.contains_key(&hash) {
+        self.take_of(hash, now, MAX_KEYS.load(Ordering::Relaxed) / SHARDS)
+    }
+
+    /// `take`, with `room` keys to a shard.
+    fn take_of(&self, hash: u64, now: u64, room: usize) -> Option<u64> {
+        let index = (hash as usize) % SHARDS;
+        let mut shard = self.shards[index].lock();
+        if shard.len() >= room && !shard.contains_key(&hash) {
             // As nginx when its zone is full: the rested keys go first, and if none did, the new
-            // key is limited (for one interval) rather than let through uncounted.
-            shard.retain(|_, rested_at| *rested_at > now);
-            if shard.len() >= MAX_KEYS.load(Ordering::Relaxed) / SHARDS {
+            // key is limited (for one interval) rather than let through uncounted. The shard is
+            // looked through once for all the new keys that come before one of its own rests (a
+            // key's time only moves later): a flood of new keys would otherwise have every one
+            // of them walk the whole shard under its lock.
+            let none_before = &self.none_rested_before[index];
+            if now < none_before.load(Ordering::Relaxed) {
+                return Some(self.interval);
+            }
+            let mut first = u64::MAX;
+            shard.retain(|_, rested_at| {
+                let kept = *rested_at > now;
+                if kept {
+                    first = first.min(*rested_at);
+                }
+                kept
+            });
+            if shard.len() >= room {
+                none_before.store(first, Ordering::Relaxed);
                 return Some(self.interval);
             }
         }
@@ -602,6 +627,7 @@ mod tests {
             ipv6_prefix: 0,
             hasher: ahash::RandomState::new(),
             shards: shards(),
+            none_rested_before: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
             limited: AtomicU64::new(0),
             keys_seen: Mutex::new(Vec::new()),
             log_key: false,
@@ -627,6 +653,30 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(zone.take(7, 10 * second), None);
         }
+    }
+
+    #[test]
+    fn a_full_shard_is_looked_through_once_until_a_key_rests() {
+        let zone = state(1, Duration::from_secs(1));
+        let second = 1_000_000_000;
+        // Keys of one shard, as many as it has room for: each rests a second from now.
+        let key = |n: u64| n * SHARDS as u64;
+        for n in 0..4 {
+            assert_eq!(zone.take_of(key(n), 0, 4), None);
+        }
+        // A new key finds no room, and nobody rested: limited for an interval.
+        assert_eq!(zone.take_of(key(10), 1, 4), Some(second));
+        assert_eq!(zone.none_rested_before[0].load(Ordering::Relaxed), second);
+        // The next new keys do not have the shard looked through: one whose time is put back
+        // behind their back (which no request does) would be found by a look, and is not.
+        zone.shards[0].lock().insert(key(0), 0);
+        assert_eq!(zone.take_of(key(11), 2, 4), Some(second));
+        assert_eq!(zone.shards[0].lock().len(), 4);
+        // A key the shard has is counted as ever.
+        assert_eq!(zone.take_of(key(1), 2, 4), Some(second - 2));
+        // When the first of them rests, the shard is looked through and the new key taken.
+        assert_eq!(zone.take_of(key(12), second, 4), None);
+        assert_eq!(zone.shards[0].lock().len(), 1);
     }
 
     #[test]
