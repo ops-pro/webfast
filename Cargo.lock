@@ -201,9 +201,9 @@ dependencies = [
 
 [[package]]
 name = "barbacane-libinjection"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f53a7bc87cc063c13a8059eec7284e82774856d10425ac1374c274da0dae1562"
+checksum = "d5beb370e39e185fdbd9715c6419717330160fbd5d20c305067b2a17ce1ec496"
 dependencies = [
  "bitflags",
  "serde_json",
@@ -1084,12 +1084,11 @@ dependencies = [
 
 [[package]]
 name = "maxminddb"
-version = "0.27.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76371bd37ce742f8954daabd0fde7f1594ee43ac2200e20c003ba5c3d65e2192"
+checksum = "4c9e49a0173dbb414d493b4120723a2a833829d7f8bf71fd80b0466fdcd17a16"
 dependencies = [
  "ipnetwork",
- "log",
  "memchr",
  "serde",
  "thiserror",
@@ -2257,8 +2256,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-challenge"
-version = "0.1.6"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#1d62750db18127e8af65f709cc1edd6dc3190b1d"
+version = "0.1.7"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2329,8 +2328,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-ngfw"
-version = "0.1.6"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#1d62750db18127e8af65f709cc1edd6dc3190b1d"
+version = "0.1.7"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2356,8 +2355,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-ngfw-crs"
-version = "0.1.6"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#1d62750db18127e8af65f709cc1edd6dc3190b1d"
+version = "0.1.7"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
 dependencies = [
  "aho-corasick",
  "anyhow",
