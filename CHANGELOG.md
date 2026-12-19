@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.14 — 2026-12-19
 
 WebSocket over HTTP/3, the libraries at their new versions, and the rest of the review: what
 was read in the code and not measured then.
@@ -18,6 +18,14 @@ was read in the code and not measured then.
   `walkdir` 3, and the newest compatible versions of the rest. The tests of what YAML is read
   as pass as they were (the parser's option for numbers with underscores was renamed: `1_000`
   stays a string).
+- The modules are [webfast-modules 0.1.7](https://github.com/ops-pro/webfast-modules/releases/tag/v0.1.7):
+  the CRS engine no longer spends a minute of a processor on a JSON body of 64 KiB with a long
+  key over thousands of leaves, nor a second on tens of thousands of arguments. Its
+  `tx.max_num_args` is 1000 unless set: **with the CRS engine, a request with more than 1000
+  arguments that passed before is blocked now** (rule 920380); an API that takes such documents
+  sets `engines: { crs: { tx: { max_num_args: … } } }`. With the modules come
+  `barbacane-libinjection` 0.1.4, which no longer misses a `javascript:` URL written with
+  `&Tab;` or `&NewLine;` inside the word, and `maxminddb` 0.34.
 
 Worth knowing:
 
