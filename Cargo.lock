@@ -2256,8 +2256,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-challenge"
-version = "0.1.7"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
+version = "0.1.8"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#7052a2a5c69f7ae8d142462a768c228deeef1eed"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2328,8 +2328,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-ngfw"
-version = "0.1.7"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
+version = "0.1.8"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#7052a2a5c69f7ae8d142462a768c228deeef1eed"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2355,8 +2355,8 @@ dependencies = [
 
 [[package]]
 name = "webfast-ngfw-crs"
-version = "0.1.7"
-source = "git+https://github.com/ops-pro/webfast-modules?branch=main#f7e3537bb6c2cd79359fb0f52761d84c1f4007e5"
+version = "0.1.8"
+source = "git+https://github.com/ops-pro/webfast-modules?branch=main#7052a2a5c69f7ae8d142462a768c228deeef1eed"
 dependencies = [
  "aho-corasick",
  "anyhow",
