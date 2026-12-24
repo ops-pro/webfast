@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Libraries: `jsonschema` 0.67, `tokio` 1.55, `zstd` 0.14.6, and the newest compatible versions
+  of the rest.
+
 ## 0.1.14 — 2026-12-19
 
 WebSocket over HTTP/3, the libraries at their new versions, and the rest of the review: what
