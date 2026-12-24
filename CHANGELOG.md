@@ -2,8 +2,24 @@
 
 ## Unreleased
 
+- **`protocols`, `ciphers` and `curves` in a site's `tls` block**, as Caddy reads them: the TLS
+  versions (`tls1.2`, `tls1.3`), the TLS 1.2 suites and the key exchange groups a site's
+  handshakes may use. The defaults stay as they were (TLS 1.2 and 1.3, every suite and group
+  rustls has): the options are for a site that must refuse more, `protocols tls1.3` say. The
+  configuration is chosen by the name a handshake asks for, and a request reaches a site only
+  over a connection whose handshake was under the site's own options (421 otherwise, as with
+  `client_auth`). A name Caddy has and rustls does not (the CBC suites, 3DES, `secp521r1`) is
+  left out with a warning. HTTP/3 stays TLS 1.3, with the curves every site of the port allows
+  (docs/configuration.md, TLS versions, cipher suites and curves).
 - Libraries: `jsonschema` 0.67, `tokio` 1.55, `zstd` 0.14.6, and the newest compatible versions
   of the rest.
+
+Worth knowing:
+
+- A `tls` block with `protocols`, `ciphers` or `curves` was an error at start, and now loads.
+- For code written against `webfast-core`: `config::Site` has `tls_params`;
+  `tls::server_config` takes a site's `tls::Params`; `client_auth::Base` has `params`, and
+  `client_auth::Policies::build` takes each site's.
 
 ## 0.1.14 — 2026-12-19
 

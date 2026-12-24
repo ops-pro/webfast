@@ -198,6 +198,9 @@ pub struct Spec {
 pub struct Base {
     pub resolver: Arc<CertResolver>,
     pub alpn: Vec<Vec<u8>>,
+    /// The site's `tls { protocols, ciphers, curves }` (src/tls.rs `Params`): of each policy, not
+    /// of the port (`Policies::build` puts the site's in).
+    pub params: Option<Arc<crate::tls::Params>>,
 }
 
 /// A file's size and modification time: changed when it is written again.
@@ -496,6 +499,11 @@ impl Policy {
     /// The configuration a handshake for this policy's sites goes on with.
     pub fn config(&self) -> Arc<rustls::ServerConfig> {
         self.config.load_full()
+    }
+
+    /// The TLS parameters of the policy's sites (src/tls.rs `Params`).
+    pub fn params(&self) -> Option<&Arc<crate::tls::Params>> {
+        self.base.params.as_ref()
     }
 
     pub fn spec(&self) -> &Arc<Spec> {
@@ -992,6 +1000,7 @@ fn configuration(spec: &Spec, base: &Base, material: &Material) -> Result<rustls
         false,
         None,
         Some(verifier(spec, material)),
+        base.params.as_deref(),
     )
 }
 
@@ -1152,6 +1161,9 @@ impl ClientCertVerifier for Refusing {
     }
 }
 
+/// A site as `Policies::build` takes it: its hosts, its `client_auth` and its TLS parameters.
+pub type Placed<'a> = (&'a [String], Option<&'a Arc<Spec>>, Option<&'a Arc<crate::tls::Params>>);
+
 /// A port's policies, by the sites they are of.
 pub struct Policies {
     /// One entry per site, in the routing's order; `None`: a site without `client_auth`.
@@ -1165,36 +1177,42 @@ impl Policies {
     /// read; a new one reads its files here (an error of the configuration) and asks its URLs
     /// once before it is used (one that does not answer is asked again by `watch`).
     pub async fn build<'a>(
-        sites: impl Iterator<Item = (&'a [String], Option<&'a Arc<Spec>>)>,
+        sites: impl Iterator<Item = Placed<'a>>,
         base: &Base,
         previous: Option<&Policies>,
     ) -> Result<Option<Policies>> {
-        let sites: Vec<(&[String], Option<&Arc<Spec>>)> = sites.collect();
-        if sites.iter().all(|(_, spec)| spec.is_none()) {
+        let sites: Vec<Placed<'a>> = sites.collect();
+        if sites.iter().all(|(_, spec, _)| spec.is_none()) {
             return Ok(None);
         }
         let mut made: Vec<Arc<Policy>> = Vec::new();
         let mut placed = Vec::with_capacity(sites.len());
-        for (_, spec) in &sites {
+        for (_, spec, params) in &sites {
             let Some(spec) = spec else {
                 placed.push(None);
                 continue;
             };
-            if let Some(policy) = made.iter().find(|policy| policy.spec == **spec) {
+            // The same `client_auth` under other TLS parameters is another configuration.
+            let same = |policy: &&Arc<Policy>| policy.spec == **spec && policy.base.params.as_ref() == *params;
+            if let Some(policy) = made.iter().find(same) {
                 placed.push(Some(policy.clone()));
                 continue;
             }
             let kept = previous
                 .into_iter()
                 .flat_map(|previous| previous.sites.iter().flatten())
-                .find(|policy| policy.spec == **spec);
+                .find(same);
             let policy = match kept {
                 Some(policy) => {
                     policy.trust_again()?;
                     policy.clone()
                 }
                 None => {
-                    let policy = Policy::new((*spec).clone(), base.clone())?;
+                    let base = Base {
+                        params: params.cloned(),
+                        ..base.clone()
+                    };
+                    let policy = Policy::new((*spec).clone(), base)?;
                     policy.refresh().await;
                     watch(&policy);
                     policy
@@ -1204,7 +1222,7 @@ impl Policies {
             placed.push(Some(policy));
         }
         Ok(Some(Policies {
-            index: HostIndex::new(sites.iter().map(|(hosts, _)| *hosts)),
+            index: HostIndex::new(sites.iter().map(|(hosts, ..)| *hosts)),
             sites: placed,
         }))
     }
@@ -1212,14 +1230,7 @@ impl Policies {
     /// The policy for a handshake that asks for `name`: that of the site a request for the name
     /// goes to (src/server.rs `Routing::select`); `None`: the site has none, or no site fits.
     pub fn for_name(&self, name: Option<&str>) -> Option<&Arc<Policy>> {
-        let any = self.index.any().first().copied();
-        let named = name.and_then(|name| {
-            self.index.lookup(name, |exact, wildcard| {
-                exact.first().into_iter().chain(wildcard.first()).min().copied()
-            })
-        });
-        let first = any.into_iter().chain(named).min()?;
-        self.sites.get(first as usize)?.as_ref()
+        self.sites.get(crate::tls::site_of(&self.index, name)?)?.as_ref()
     }
 }
 

@@ -188,6 +188,7 @@ impl Port {
             base: Base {
                 resolver: Arc::new(resolver),
                 alpn: vec![b"http/1.1".to_vec()],
+                params: None,
             },
             roots: Arc::new(roots),
         }
@@ -498,7 +499,7 @@ async fn a_handshake_gets_the_policy_of_the_site_its_name_goes_to() {
         (hosts(&["*.example.test"]), Some(&lax)),
         (hosts(&["other.test"]), Some(&strict)),
     ];
-    let listed = || sites.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec));
+    let listed = || sites.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec, None));
     let policies = Policies::build(listed(), &port.base, None).await.unwrap().unwrap();
     let mode = |name: Option<&str>| policies.for_name(name).map(|policy| policy.spec.mode);
     assert_eq!(mode(Some("api.example.test")), Some(Mode::RequireAndVerify));
@@ -518,7 +519,7 @@ async fn a_handshake_gets_the_policy_of_the_site_its_name_goes_to() {
     // No site with one: no policies at all.
     let none = [(hosts(&["a.test"]), None::<&Arc<Spec>>)];
     let built = Policies::build(
-        none.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec)),
+        none.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec, None)),
         &port.base,
         None,
     )
@@ -1291,7 +1292,7 @@ async fn a_url_under_an_authority_of_ones_own_is_verified_with_it() {
     // and the server is nobody's any more; one that cannot be read refuses the reload.
     let fetched_spec = policy.spec().clone();
     let sites = [(vec!["a.test".to_string()], Some(&fetched_spec))];
-    let listed = || sites.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec));
+    let listed = || sites.iter().map(|(hosts, spec)| (hosts.as_slice(), *spec, None));
     let first = Policies::build(listed(), &port.base, None).await.unwrap().unwrap();
     port.write("pki.pem", &other.pem);
     let again = Policies::build(listed(), &port.base, Some(&first))

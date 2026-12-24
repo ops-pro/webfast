@@ -568,11 +568,11 @@ fn what_the_caddyfile_may_say() {
         let error = format!("{:#}", load(&bad).err().unwrap_or_else(|| panic!("{bad}: accepted")));
         assert!(error.contains(why), "{bad}: {error}");
     }
-    // Only client_auth in a tls block, and only for an HTTPS site.
+    // Nothing in a tls block but what is read, and client_auth only for an HTTPS site.
     for (text, why) in [
         (
-            format!("a.test:0 {{\n\ttls {d}/server.pem {d}/server.key {{\n\t\tprotocols tls1.3\n\t}}\n}}\n"),
-            "protocols is not supported",
+            format!("a.test:0 {{\n\ttls {d}/server.pem {d}/server.key {{\n\t\talpn h2\n\t}}\n}}\n"),
+            "alpn is not supported",
         ),
         (
             "http://a.test:0 {\n\ttls {\n\t\tclient_auth {\n\t\t\tmode require\n\t\t}\n\t}\n}\n".to_string(),

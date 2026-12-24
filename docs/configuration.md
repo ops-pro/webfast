@@ -15,7 +15,7 @@ Docker image starts with it.
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Syntax         | blocks, quotes and backticks, comments, `\` line continuation, `{$ENV}` / `{$ENV:default}`, snippets `(name)`, `import <snippet>` / `import <file or glob>`                                                                                                                                                                                    |
 | Global options | `auto_https off|disable_redirects|disable_certs`, `email`, `acme_ca`, `acme_ca_root` (Automatic certificates), `admin off`, `http_port`, `https_port`, `grace_period`, `debug`, `order`, `servers [:port] { trusted_proxies static …, trusted_proxies_strict, client_ip_headers, protocols, strict_sni_host [on|insecure_off], timeouts { read_header, idle }, max_header_size <size> }`, `cache { … }` (Proxy cache), `log_policy { … }` (Log privacy)                                                                           |
-| Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); each with or without `{ client_auth { … } }` (Client certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
+| Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); each with or without a block of `protocols`, `ciphers`, `curves` (TLS versions, cipher suites and curves) and `client_auth { … }` (Client certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
 | Directives     | `root`, `header` (set, `+`add, `-`delete incl. `-Prefix*`, `?`default, `defer`), `request_header`, `request_body { max_size }`, `redir` (3xx, `permanent`, `temporary`, `html`), `rewrite`, `try_files`, `encode`, `route`, `handle`, `handle_path`, `error`, `respond`, `reverse_proxy`, `file_server`, `rate_limit` (Rate limits), `cache` (Proxy cache)                  |
 | Matchers       | `path`, `path_regexp`, `file` (`root`, `try_files`, `try_policy first_exist`), `not`, `host`, `method`, `header`, `client_ip`, `remote_ip`, `protocol`, `vars`, `vars_regexp` (on a placeholder); inline `*`, `/path`, `@name`                                                                                                                                                           |
 | reverse_proxy  | upstreams by address or name (resolved at start, refreshed at their TTL), `to`, every `lb_policy` (`random`, `random_choose`, `first`, `round_robin`, `weighted_round_robin`, `least_conn`, `ip_hash`, `client_ip_hash`, `uri_hash`, `query`, `header`, `cookie`), `lb_retries`, `lb_try_duration`, `lb_try_interval`, passive health (`fail_duration`, `max_fails`, `unhealthy_status`, `unhealthy_latency`, `unhealthy_request_count`), active health checks (`health_uri`, `health_port`, `health_interval`, `health_timeout`, `health_passes`, `health_fails`, `health_method`, `health_request_body`, `health_headers`, `health_status`, `health_body`), `flush_interval`, `header_up`, `header_down`, `transport http { dial_timeout, response_header_timeout, keepalive, resolvers, versions, tls, tls_server_name, tls_trusted_ca_certs, tls_trust_pool file, tls_client_auth, tls_insecure_skip_verify, tls_except_ports, tls_timeout }`, `https://` and `h2c://` upstreams, HTTP/2 and HTTP/3 to them (Upstreams) |
@@ -354,8 +354,67 @@ both are answered before any route, so nothing in the site stands in the way. Th
 and the account live under `WEB_ACME_DIR` (`/data/acme`; in the image, a volume on `/data`),
 0600 for the keys. Until a host's certificate is there a handshake for it ends with no
 certificate, as for a name no site serves; a failure keeps what is on disk and is tried again with
-a back-off, never within two minutes. Not done: wildcards (DNS-01), `tls internal`, `tls { … }`
-blocks other than `client_auth`, on-demand TLS, several replicas sharing one directory.
+a back-off, never within two minutes. Not done: wildcards (DNS-01), `tls internal`, in a
+`tls { … }` block anything but `protocols`, `ciphers`, `curves` and `client_auth`, on-demand TLS,
+several replicas sharing one directory.
+
+### TLS versions, cipher suites and curves
+
+`protocols`, `ciphers` and `curves` in a site's `tls` block narrow what its handshakes may use,
+as Caddy reads them. Without them a site takes TLS 1.2 and 1.3 with every suite and group the
+server has (docs/operations.md, TLS and HTTP/3), and nothing needs setting; they are for a site
+that must refuse more.
+
+```caddyfile
+api.example.com {
+	tls /etc/tls/api.pem /etc/tls/api.key {
+		protocols tls1.3
+	}
+	reverse_proxy app:8080
+}
+old.example.com {
+	tls {
+		protocols tls1.2 tls1.3
+		ciphers TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+		curves x25519mlkem768 x25519 secp384r1
+	}
+	respond "hello"
+}
+```
+
+| Option | What it sets |
+| ------ | ------------ |
+| `protocols <min> [<max>]` | the versions taken, of `tls1.2` and `tls1.3`; without `<max>`, up to TLS 1.3. Given again, it replaces |
+| `ciphers <suites…>` | the TLS 1.2 suites left: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`. Given again, it adds |
+| `curves <groups…>` | the key exchange groups left, for both versions: `x25519mlkem768`, `secp256r1mlkem768`, `secp384r1mlkem1024`, `x25519`, `secp256r1`, `secp384r1`. Given again, it adds |
+
+- **Names Caddy has and this server does not.** The CBC suites, `TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA`
+  and `secp521r1` are not in rustls: such a name is left out with a warning in the log, so that
+  a Caddyfile that lists it loads, and the clients that could do nothing else are refused. A
+  `curves` with nothing left is an error; a `ciphers` with no TLS 1.2 suite left turns TLS 1.2
+  off for the site (an error when TLS 1.3 is off too). A name neither has is an error.
+- **TLS 1.3 suites** (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
+  `TLS_CHACHA20_POLY1305_SHA256`) are taken in `ciphers` and change nothing, as in Caddy: all
+  three stay on.
+- **Order.** The options say what is left, not what is preferred: among the suites left the
+  client's order decides, as it does without `ciphers`, and among the groups left rustls
+  chooses as it does without `curves`.
+- **Per site.** The configuration is chosen by the name the handshake asks for; a handshake
+  with no name, or with a name no site has, takes that of the site for any host, else the
+  defaults. A request reaches a site only over a connection whose handshake was under the
+  same three options as the site's: over one opened for a site with others (a browser reusing
+  an HTTP/2 connection, a Host that differs from the SNI) it gets 421 and the client asks
+  again on a connection of its own — so `protocols tls1.3` cannot be gone around through the
+  name of a neighbour. Caddy makes no such check.
+- **HTTP/3** is TLS 1.3 whatever `protocols` says, and `ciphers` does not touch it. A port has
+  one QUIC configuration for all its sites: its curves are those every site of the port
+  allows (a site without `curves` allows all), so over HTTP/3 a site may offer fewer than its
+  own list, never one it left out. Sites whose `curves` have none in common are an error while
+  the port offers `h3`. No 421 there.
+- **Reload.** The options are read again by a reload, for the handshakes after it; a
+  connection opened under the old ones is answered 421 by the site that changed them.
+- They need an HTTPS site, and go with `client_auth` in the same block: the site's policy is
+  then made with them.
 
 ### Client certificates
 
@@ -1163,7 +1222,7 @@ Those an answer shows are checked by `compat/`:
   not modification time and size; there is no
   `Last-Modified`.
 - Automatic HTTPS obtains certificates by HTTP-01 or TLS-ALPN-01 only (no DNS-01, so no
-  wildcards), has no `tls internal`, no `tls { … }` block but for `client_auth`, no on-demand TLS, and orders one
+  wildcards), has no `tls internal`, in a `tls { … }` block only `protocols`, `ciphers`, `curves` and `client_auth`, no on-demand TLS, and orders one
   certificate at a time; a host whose certificate is not there yet gets no certificate at all in a
   handshake (Caddy serves none either, but answers plain HTTP meanwhile).
 - `client_auth` (Client certificates): the pool sources are `file`, `inline` and `http`, with

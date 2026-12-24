@@ -225,6 +225,9 @@ pub struct Site {
     /// was under this very policy (src/server.rs: 421 otherwise).
     #[cfg(feature = "client-auth")]
     pub client_auth: Option<Arc<crate::client_auth::Spec>>,
+    /// `tls { protocols …; ciphers …; curves … }`: what its handshakes are narrowed to
+    /// (src/tls.rs `Params`); `None`: none is set, the defaults.
+    pub tls_params: Option<Arc<crate::tls::Params>>,
 }
 
 /// Caddy's default directive order (httpcaddyfile); the modules' directives are put in it where
@@ -415,6 +418,8 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
         // `tls { client_auth { … } }`: client certificates (src/client_auth.rs).
         #[cfg(feature = "client-auth")]
         let mut client_auth: Option<Arc<crate::client_auth::Spec>> = None;
+        // `tls { protocols …; ciphers …; curves … }` (src/tls.rs `Params`).
+        let mut tls_params = TlsOptions::default();
         let mut log: Option<Arc<AccessLog>> = None;
         let mut body = Vec::new();
         let mut error_blocks = Vec::new();
@@ -423,22 +428,27 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                 "handle_errors" => error_blocks.push(line),
                 "tls" => {
                     let inner = line.block.as_deref().unwrap_or(&[]);
-                    if let Some(other) = inner.iter().find(|sub| sub.name() != "client_auth") {
-                        bail!(at_err(
-                            &other.at,
-                            format!("tls: {} is not supported (a tls block takes client_auth)", other.name())
-                        ));
-                    }
-                    #[cfg(not(feature = "client-auth"))]
-                    if let Some(sub) = inner.first() {
-                        bail!(at_err(&sub.at, "client_auth: built without the client-auth feature"));
-                    }
-                    #[cfg(feature = "client-auth")]
                     for sub in inner {
-                        if client_auth.is_some() {
-                            bail!(at_err(&sub.at, "client_auth is given twice"));
+                        match sub.name() {
+                            "protocols" | "ciphers" | "curves" => tls_params.read(sub)?,
+                            #[cfg(not(feature = "client-auth"))]
+                            "client_auth" => {
+                                bail!(at_err(&sub.at, "client_auth: built without the client-auth feature"))
+                            }
+                            #[cfg(feature = "client-auth")]
+                            "client_auth" => {
+                                if client_auth.is_some() {
+                                    bail!(at_err(&sub.at, "client_auth is given twice"));
+                                }
+                                client_auth = Some(Arc::new(parse_client_auth(sub)?));
+                            }
+                            other => bail!(at_err(
+                                &sub.at,
+                                format!(
+                                    "tls: {other} is not supported (a tls block takes protocols, ciphers, curves and client_auth)"
+                                )
+                            )),
                         }
-                        client_auth = Some(Arc::new(parse_client_auth(sub)?));
                     }
                     // `tls { … }` alone: the certificate is obtained, or given by another line.
                     if line.block.is_some() && line.tokens.len() == 1 {
@@ -494,6 +504,8 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
             });
         }
         let routes: Arc<[Route]> = routes.into();
+        let tls_set = tls_params.at.clone();
+        let tls_params = tls_params.finish()?.map(Arc::new);
         for address in addresses {
             let port = match (address.port, address.scheme.as_deref()) {
                 (Some(port), _) => port,
@@ -517,6 +529,12 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                 bail!(at_err(
                     &block.at,
                     format!("{}: client_auth needs an HTTPS site", address.text)
+                ));
+            }
+            if let (false, Some(at)) = (secure, &tls_set) {
+                bail!(at_err(
+                    at,
+                    format!("{}: protocols, ciphers and curves need an HTTPS site", address.text)
                 ));
             }
             let hosts = if address.host.is_empty() || address.host == "*" {
@@ -586,6 +604,7 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                     answers: arc_swap::ArcSwapOption::empty(),
                     #[cfg(feature = "client-auth")]
                     client_auth: client_auth.clone(),
+                    tls_params: tls_params.clone(),
                 },
                 at: block.at.clone(),
             });
@@ -712,6 +731,7 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                     answers: arc_swap::ArcSwapOption::empty(),
                     #[cfg(feature = "client-auth")]
                     client_auth: None,
+                    tls_params: None,
                 });
             }
             if !sites.is_empty() {
@@ -1121,6 +1141,107 @@ fn one_arg(line: &Line) -> Result<String> {
         bail!(at_err(&line.at, format!("{} takes exactly one argument", line.name())));
     }
     Ok(line.tokens[1].text.clone())
+}
+
+/// `protocols`, `ciphers` and `curves` of a site's `tls` blocks, as Caddy reads them: `protocols`
+/// given again replaces, `ciphers` and `curves` given again add. A name Caddy has and rustls does
+/// not (the CBC suites, 3DES, secp521r1) is left out with a warning, so that a Caddyfile that
+/// lists it still loads; a list with nothing left is an error.
+#[derive(Default)]
+struct TlsOptions {
+    /// Where the first of them is, for the errors.
+    at: Option<Location>,
+    protocols: Option<(u8, u8)>,
+    ciphers: Option<Vec<rustls::CipherSuite>>,
+    curves: Option<Vec<rustls::NamedGroup>>,
+}
+
+impl TlsOptions {
+    fn read(&mut self, line: &Line) -> Result<()> {
+        use crate::tls::{Named, Params};
+        if line.block.is_some() {
+            bail!(at_err(&line.at, format!("{} takes no block", line.name())));
+        }
+        self.at.get_or_insert_with(|| line.at.clone());
+        let mut names = Vec::new();
+        for token in &line.tokens[1..] {
+            names.push(static_text(token)?);
+        }
+        match line.name() {
+            "protocols" => {
+                if names.is_empty() || names.len() > 2 {
+                    bail!(at_err(
+                        &line.at,
+                        "protocols: `protocols <min> [<max>]`, of tls1.2 and tls1.3"
+                    ));
+                }
+                let mut versions = Vec::new();
+                for name in &names {
+                    versions.push(Params::protocol(name).ok_or_else(|| {
+                        at_err(
+                            &line.at,
+                            format!("protocols: {name} is not known or not supported (tls1.2, tls1.3)"),
+                        )
+                    })?);
+                }
+                let (min, max) = (versions[0], versions.get(1).copied().unwrap_or(3));
+                if min > max {
+                    bail!(at_err(&line.at, "protocols: the minimum is above the maximum"));
+                }
+                self.protocols = Some((min, max));
+            }
+            "ciphers" => {
+                let ciphers = self.ciphers.get_or_insert_default();
+                for name in &names {
+                    match Params::cipher(name) {
+                        Named::Has(suite) if !ciphers.contains(&suite) => ciphers.push(suite),
+                        Named::Has(_) | Named::Fixed => {}
+                        Named::Lacks => {
+                            tracing::warn!(at = %line.at, cipher = %name, "tls: a cipher suite this server does not have is left out")
+                        }
+                        Named::Unknown => bail!(at_err(&line.at, format!("ciphers: {name} is not known"))),
+                    }
+                }
+            }
+            _ => {
+                let curves = self.curves.get_or_insert_default();
+                for name in &names {
+                    match Params::curve(name) {
+                        Named::Has(curve) if !curves.contains(&curve) => curves.push(curve),
+                        Named::Has(_) | Named::Fixed => {}
+                        Named::Lacks => {
+                            tracing::warn!(at = %line.at, curve = %name, "tls: a curve this server does not have is left out")
+                        }
+                        Named::Unknown => bail!(at_err(&line.at, format!("curves: {name} is not known"))),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `None`: nothing is set, or only what the defaults are.
+    fn finish(self) -> Result<Option<crate::tls::Params>> {
+        let Some(at) = self.at else { return Ok(None) };
+        let (min, max) = self.protocols.unwrap_or((2, 3));
+        // No TLS 1.2 suite left (only TLS 1.3 ones named, or ones this server lacks): no TLS 1.2
+        // handshake can be made, as in Caddy.
+        let no_suite = self.ciphers.as_ref().is_some_and(Vec::is_empty);
+        if no_suite && max == 2 {
+            bail!(at_err(&at, "ciphers: none of them is a TLS 1.2 suite this server has"));
+        }
+        let ciphers = self.ciphers.filter(|_| !no_suite && min == 2);
+        if self.curves.as_ref().is_some_and(Vec::is_empty) {
+            bail!(at_err(&at, "curves: none of them is one this server has"));
+        }
+        let params = crate::tls::Params {
+            no_tls12: min == 3 || no_suite,
+            no_tls13: max == 2,
+            ciphers,
+            curves: self.curves,
+        };
+        Ok((params != crate::tls::Params::default()).then_some(params))
+    }
 }
 
 /// `client_auth { … }` of a site's `tls` block: Caddy's `mode` and `trust_pool` (`file`, `inline`,
@@ -3908,7 +4029,7 @@ mod tests {
             ),
             (
                 "example.com {\n\ttls {\n\t\tca x\n\t}\n\trespond x\n}\n",
-                "tls: ca is not supported (a tls block takes client_auth)",
+                "tls: ca is not supported (a tls block takes protocols, ciphers, curves and client_auth)",
             ),
             ("{\n\temail nope\n}\n:80 {\n}\n", "not an address"),
             (
@@ -3998,6 +4119,72 @@ mod tests {
             let text = format!("{{\n\tservers {{\n\t\tstrict_sni_host{option}\n\t}}\n}}\n:80 {{\n}}\n");
             assert_eq!(compile_text(&text).unwrap().servers[0].strict_host, on, "{option:?}");
         }
+    }
+
+    #[test]
+    fn tls_protocols_ciphers_and_curves() {
+        use rustls::{CipherSuite, NamedGroup};
+        let site = |block: &str| format!("a.test:8443 {{\n\ttls c.pem k.pem {{\n{block}\n\t}}\n\trespond x\n}}\n");
+        let params = |block: &str| {
+            compile_text(&site(block)).unwrap().servers[0].sites[0]
+                .tls_params
+                .clone()
+        };
+        // What the defaults are sets nothing.
+        assert_eq!(params("\t\tprotocols tls1.2 tls1.3"), None);
+        assert_eq!(params("\t\tprotocols tls1.2"), None);
+        let only13 = params("\t\tprotocols tls1.3").unwrap();
+        assert!(only13.no_tls12 && !only13.no_tls13 && only13.ciphers.is_none() && only13.curves.is_none());
+        // Given again, `protocols` replaces.
+        let only12 = params("\t\tprotocols tls1.3\n\t\tprotocols tls1.2 tls1.2").unwrap();
+        assert!(only12.no_tls13 && !only12.no_tls12);
+        // `ciphers` given again adds; a suite rustls lacks is left out, a TLS 1.3 one changes nothing.
+        let ciphers = params(
+            "\t\tciphers TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA TLS_AES_128_GCM_SHA256\n\t\tciphers TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        )
+        .unwrap();
+        assert_eq!(
+            ciphers.ciphers,
+            Some(vec![
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+            ])
+        );
+        assert!(!ciphers.no_tls12);
+        // No TLS 1.2 suite left: no TLS 1.2; with TLS 1.3 alone, `ciphers` says nothing.
+        let none = params("\t\tciphers TLS_AES_128_GCM_SHA256").unwrap();
+        assert!(none.no_tls12 && none.ciphers.is_none());
+        let unused = params("\t\tprotocols tls1.3\n\t\tciphers TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384").unwrap();
+        assert_eq!(unused, only13);
+        let curves = params("\t\tcurves x25519 secp521r1\n\t\tcurves secp384r1 x25519").unwrap();
+        assert_eq!(curves.curves, Some(vec![NamedGroup::X25519, NamedGroup::secp384r1]));
+        // A block of them alone, beside the certificate's line.
+        let text = "a.test:8443 {\n\ttls c.pem k.pem\n\ttls {\n\t\tprotocols tls1.3\n\t}\n}\n";
+        assert!(compile_text(text).unwrap().servers[0].sites[0].tls_params.is_some());
+        for (block, message) in [
+            ("\t\tprotocols", "protocols <min> [<max>]"),
+            ("\t\tprotocols tls1.2 tls1.3 tls1.3", "protocols <min> [<max>]"),
+            ("\t\tprotocols tls1.1", "tls1.1 is not known or not supported"),
+            ("\t\tprotocols tls1.3 tls1.2", "minimum is above the maximum"),
+            ("\t\tciphers TLS_NOPE", "ciphers: TLS_NOPE is not known"),
+            (
+                "\t\tprotocols tls1.2 tls1.2\n\t\tciphers TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
+                "none of them is a TLS 1.2 suite",
+            ),
+            ("\t\tcurves p256", "curves: p256 is not known"),
+            ("\t\tcurves secp521r1", "curves: none of them"),
+        ] {
+            let err = compile_text(&site(block))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains(message), "{block:?}: {err}");
+        }
+        let err = compile_text("http://a.test {\n\ttls {\n\t\tprotocols tls1.3\n\t}\n}\n")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("need an HTTPS site"), "{err}");
     }
 
     #[test]

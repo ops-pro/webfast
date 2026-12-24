@@ -44,6 +44,211 @@ pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+/// A site's `tls { protocols …; ciphers …; curves … }`, as Caddy reads them: what its handshakes
+/// are narrowed to. A site that sets none has no `Params` and takes the port's configuration.
+///
+/// Over TCP a handshake goes on with the configuration of the site its SNI names (`Variants`),
+/// and a request reaches a site only over a connection whose handshake was under that site's
+/// parameters (src/server.rs: 421 otherwise). HTTP/3 has one configuration per port: it is
+/// TLS 1.3 whatever `protocols` says, `ciphers` (TLS 1.2 only, as in Caddy) does not touch it,
+/// and its curves are those every site of the port allows (`common_curves`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Params {
+    /// `protocols tls1.3`: no TLS 1.2.
+    pub no_tls12: bool,
+    /// `protocols tls1.2 tls1.2`: no TLS 1.3.
+    pub no_tls13: bool,
+    /// `ciphers`: the TLS 1.2 suites left; `None`: all that rustls has. The TLS 1.3 suites stay.
+    pub ciphers: Option<Vec<rustls::CipherSuite>>,
+    /// `curves`: the key exchange groups, in the order given; `None`: the defaults.
+    pub curves: Option<Vec<rustls::NamedGroup>>,
+}
+
+/// What a name of Caddy's `ciphers` or `curves` is here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Named<T> {
+    Has(T),
+    /// A TLS 1.3 suite: always on, as in Caddy, where the name is taken and changes nothing.
+    Fixed,
+    /// Caddy has it, rustls does not (the CBC suites, 3DES, secp521r1).
+    Lacks,
+    Unknown,
+}
+
+impl Params {
+    /// `tls1.2` or `tls1.3` of `protocols`.
+    pub fn protocol(name: &str) -> Option<u8> {
+        match name {
+            "tls1.2" => Some(2),
+            "tls1.3" => Some(3),
+            _ => None,
+        }
+    }
+
+    pub fn cipher(name: &str) -> Named<rustls::CipherSuite> {
+        use rustls::CipherSuite as S;
+        Named::Has(match name {
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" => S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" => S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            "TLS_AES_128_GCM_SHA256" | "TLS_AES_256_GCM_SHA384" | "TLS_CHACHA20_POLY1305_SHA256" => {
+                return Named::Fixed;
+            }
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"
+            | "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"
+            | "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"
+            | "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"
+            | "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA" => return Named::Lacks,
+            _ => return Named::Unknown,
+        })
+    }
+
+    pub fn curve(name: &str) -> Named<rustls::NamedGroup> {
+        use rustls::NamedGroup as G;
+        Named::Has(match name {
+            "x25519mlkem768" => G::X25519MLKEM768,
+            "secp256r1mlkem768" => G::secp256r1MLKEM768,
+            "secp384r1mlkem1024" => G::secp384r1MLKEM1024,
+            "x25519" => G::X25519,
+            "secp256r1" => G::secp256r1,
+            "secp384r1" => G::secp384r1,
+            "secp521r1" => return Named::Lacks,
+            _ => return Named::Unknown,
+        })
+    }
+
+    /// The provider narrowed to the suites and groups left.
+    fn provider(&self) -> Arc<CryptoProvider> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if let Some(ciphers) = &self.ciphers {
+            provider.cipher_suites.retain(|suite| {
+                matches!(suite, rustls::SupportedCipherSuite::Tls13(_)) || ciphers.contains(&suite.suite())
+            });
+        }
+        if let Some(curves) = &self.curves {
+            provider.kx_groups = curves
+                .iter()
+                .filter_map(|curve| {
+                    rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+                        .iter()
+                        .find(|group| group.name() == *curve)
+                        .copied()
+                })
+                .collect();
+        }
+        Arc::new(provider)
+    }
+}
+
+/// The curves HTTP/3 offers on a port, which has one QUIC configuration for all its sites: those
+/// every site allows, in the order of the first site that names any (never one a site left
+/// out). `None`: no site names any, the defaults stay. An error when the sites have none in
+/// common.
+pub fn common_curves<'a>(
+    sites: impl Iterator<Item = Option<&'a Arc<Params>>>,
+) -> Result<Option<Vec<rustls::NamedGroup>>> {
+    let mut common: Option<Vec<rustls::NamedGroup>> = None;
+    for curves in sites.flatten().filter_map(|params| params.curves.as_ref()) {
+        match &mut common {
+            Some(common) => common.retain(|curve| curves.contains(curve)),
+            None => common = Some(curves.clone()),
+        }
+    }
+    if common.as_ref().is_some_and(Vec::is_empty) {
+        anyhow::bail!(
+            "tls: the sites' `curves` have none in common, and HTTP/3 has one set for the port; name a common one, or take h3 out of `protocols`"
+        );
+    }
+    Ok(common)
+}
+
+/// The site a handshake that asks for `name` is for, among those `index` was made of: the one a
+/// request for the name goes to (src/server.rs `Routing::select`).
+pub(crate) fn site_of(index: &crate::matcher::HostIndex, name: Option<&str>) -> Option<usize> {
+    let any = index.any().first().copied();
+    let named = name.and_then(|name| {
+        index.lookup(name, |exact, wildcard| {
+            exact.first().into_iter().chain(wildcard.first()).min().copied()
+        })
+    });
+    any.into_iter().chain(named).min().map(|site| site as usize)
+}
+
+/// A port's TLS configurations for the sites with `Params`, by the sites they are of.
+pub struct Variants {
+    /// One entry per site, in the routing's order; `None`: a site without `Params`.
+    sites: Vec<Option<Variant>>,
+    index: crate::matcher::HostIndex,
+}
+
+/// A site's parameters and the configuration made of them.
+pub type Variant = (Arc<Params>, Arc<rustls::ServerConfig>);
+
+impl Variants {
+    /// The configurations of `sites` (each with its hosts, in the routing's order); `None` when
+    /// no site has parameters. Sites with the same ones share a configuration, and one of
+    /// `previous` with the same is kept, with the sessions it remembers.
+    pub fn build<'a>(
+        sites: impl Iterator<Item = (&'a [String], Option<&'a Arc<Params>>)>,
+        resolver: &Arc<CertResolver>,
+        alpn: &[Vec<u8>],
+        tickets: Option<&Arc<crate::tickets::TicketKeys>>,
+        previous: Option<&Variants>,
+    ) -> Result<Option<Variants>> {
+        let sites: Vec<(&[String], Option<&Arc<Params>>)> = sites.collect();
+        if sites.iter().all(|(_, params)| params.is_none()) {
+            return Ok(None);
+        }
+        let alpn: Vec<&[u8]> = alpn.iter().map(Vec::as_slice).collect();
+        let mut made: Vec<Variant> = Vec::new();
+        let mut placed = Vec::with_capacity(sites.len());
+        for (_, params) in &sites {
+            let Some(params) = params else {
+                placed.push(None);
+                continue;
+            };
+            let kept = made.iter().find(|(of, _)| **of == ***params).cloned().or_else(|| {
+                previous
+                    .into_iter()
+                    .flat_map(|previous| previous.sites.iter().flatten())
+                    .find(|(of, _)| **of == ***params)
+                    .cloned()
+            });
+            let variant = match kept {
+                Some(variant) => variant,
+                None => {
+                    let config = server_config(
+                        resolver.clone(),
+                        &alpn,
+                        false,
+                        tickets.cloned(),
+                        None,
+                        Some(params.as_ref()),
+                    )?;
+                    ((*params).clone(), Arc::new(config))
+                }
+            };
+            if !made.iter().any(|(of, _)| Arc::ptr_eq(of, &variant.0)) {
+                made.push(variant.clone());
+            }
+            placed.push(Some(variant));
+        }
+        Ok(Some(Variants {
+            index: crate::matcher::HostIndex::new(sites.iter().map(|(hosts, _)| *hosts)),
+            sites: placed,
+        }))
+    }
+
+    /// The parameters and configuration for a handshake that asks for `name`; `None`: its site
+    /// has none, or no site fits.
+    pub fn for_name(&self, name: Option<&str>) -> Option<&Variant> {
+        self.sites.get(site_of(&self.index, name)?)?.as_ref()
+    }
+}
+
 /// Picks the certificate for a handshake (see the module documentation).
 #[derive(Debug)]
 pub struct CertResolver {
@@ -363,19 +568,26 @@ fn choose_linear<'a>(
 /// only). Such a configuration resumes no session: a resumed handshake would pass the verifier
 /// by, and a certificate revoked or a CA taken out since would go on being accepted for as long
 /// as the client's tickets live.
+///
+/// `params`: a site's `tls { protocols, ciphers, curves }` (QUIC stays TLS 1.3).
 pub fn server_config(
     resolver: Arc<CertResolver>,
     alpn: &[&[u8]],
     quic: bool,
     tickets: Option<Arc<crate::tickets::TicketKeys>>,
     verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    params: Option<&Params>,
 ) -> Result<rustls::ServerConfig> {
-    let builder = rustls::ServerConfig::builder_with_provider(provider());
-    let builder = if quic {
-        builder.with_protocol_versions(&[&rustls::version::TLS13])?
-    } else {
-        builder.with_safe_default_protocol_versions()?
+    let builder = rustls::ServerConfig::builder_with_provider(params.map_or_else(provider, Params::provider));
+    let versions: &[&rustls::SupportedProtocolVersion] = match params {
+        _ if quic => &[&rustls::version::TLS13],
+        Some(params) if params.no_tls12 => &[&rustls::version::TLS13],
+        Some(params) if params.no_tls13 => &[&rustls::version::TLS12],
+        _ => rustls::DEFAULT_VERSIONS,
     };
+    let builder = builder
+        .with_protocol_versions(versions)
+        .context("tls: no cipher suite or curve is left for the protocols")?;
     let certificates = resolver.loaded.read().map_or(1, |l| l.len());
     let verified = verifier.is_some();
     let mut config = match verifier {
@@ -690,6 +902,199 @@ mod tests {
         sent
     }
 
+    /// What a handshake between these two settles on: the version, the suite and the key
+    /// exchange group. `None`: it fails.
+    fn negotiated(
+        server: &Arc<rustls::ServerConfig>,
+        client: rustls::ClientConfig,
+    ) -> Option<(rustls::ProtocolVersion, rustls::CipherSuite, rustls::NamedGroup)> {
+        let mut server = rustls::ServerConnection::new(server.clone()).unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap();
+        for _ in 0..10 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut bytes = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut bytes).unwrap();
+            }
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).unwrap();
+                server.process_new_packets().ok()?;
+            }
+            let mut bytes = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut bytes).unwrap();
+            }
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                client.read_tls(&mut rest).unwrap();
+                client.process_new_packets().ok()?;
+            }
+        }
+        if client.is_handshaking() || server.is_handshaking() {
+            return None;
+        }
+        Some((
+            server.protocol_version()?,
+            server.negotiated_cipher_suite()?.suite(),
+            server.negotiated_key_exchange_group()?.name(),
+        ))
+    }
+
+    #[test]
+    fn a_sites_protocols_ciphers_and_curves_narrow_its_handshakes() {
+        use rustls::version::{TLS12, TLS13};
+        use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let signing = provider().key_provider.load_private_key(key).unwrap();
+        let resolver = Arc::new(CertResolver {
+            strict_sni: false,
+            loaded: RwLock::new(Loaded::new(vec![LoadedEntry {
+                spec: CertSpec {
+                    hosts: Vec::new(),
+                    cert: PathBuf::new(),
+                    key: PathBuf::new(),
+                    managed: false,
+                },
+                key: Some(Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing))),
+                stamp: Vec::new(),
+            }])),
+        });
+        let server = |params: Params| {
+            Arc::new(server_config(resolver.clone(), &[b"h2"], false, None, None, Some(&params)).unwrap())
+        };
+        // A client of these versions, its provider narrowed by `narrow`.
+        let client = |versions: &[&'static rustls::SupportedProtocolVersion], narrow: &dyn Fn(&mut CryptoProvider)| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+            let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+            narrow(&mut provider);
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        };
+        let (old, new, both): (&[_], &[_], &[_]) = (&[&TLS12], &[&TLS13], &[&TLS13, &TLS12]);
+        let any = |_: &mut CryptoProvider| {};
+
+        // `protocols tls1.3`, and `protocols tls1.2 tls1.2`.
+        let only13 = server(Params {
+            no_tls12: true,
+            ..Params::default()
+        });
+        assert_eq!(negotiated(&only13, client(old, &any)), None);
+        assert_eq!(
+            negotiated(&only13, client(both, &any)).unwrap().0,
+            ProtocolVersion::TLSv1_3
+        );
+        let only12 = server(Params {
+            no_tls13: true,
+            ..Params::default()
+        });
+        assert_eq!(negotiated(&only12, client(new, &any)), None);
+        assert_eq!(
+            negotiated(&only12, client(both, &any)).unwrap().0,
+            ProtocolVersion::TLSv1_2
+        );
+
+        // `ciphers`: the TLS 1.2 suites left; TLS 1.3 goes on as before.
+        let suite = CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        let one = server(Params {
+            ciphers: Some(vec![suite]),
+            ..Params::default()
+        });
+        assert_eq!(negotiated(&one, client(old, &any)).unwrap().1, suite);
+        let without = |provider: &mut CryptoProvider| provider.cipher_suites.retain(|s| s.suite() != suite);
+        assert_eq!(negotiated(&one, client(old, &without)), None);
+        assert!(negotiated(&one, client(new, &without)).is_some());
+
+        // `curves`: over both versions.
+        let p384 = server(Params {
+            curves: Some(vec![NamedGroup::secp384r1]),
+            ..Params::default()
+        });
+        for versions in [old, new] {
+            assert_eq!(
+                negotiated(&p384, client(versions, &any)).unwrap().2,
+                NamedGroup::secp384r1
+            );
+            let x25519 =
+                |provider: &mut CryptoProvider| provider.kx_groups.retain(|group| group.name() == NamedGroup::X25519);
+            assert_eq!(negotiated(&p384, client(versions, &x25519)), None);
+        }
+
+        // By site: those with the same parameters share a configuration, which a reload keeps.
+        let strict = Arc::new(Params {
+            no_tls12: true,
+            ..Params::default()
+        });
+        let curved = Arc::new(Params {
+            curves: Some(vec![NamedGroup::secp384r1, NamedGroup::X25519]),
+            ..Params::default()
+        });
+        let hosts = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let sites = [
+            (hosts(&["a.test"]), Some(strict.clone())),
+            (hosts(&["b.test"]), None),
+            (hosts(&["c.test", "*.c.test"]), Some(Arc::new((*strict).clone()))),
+            (hosts(&[]), Some(curved.clone())),
+        ];
+        let listed = || sites.iter().map(|(hosts, params)| (hosts.as_slice(), params.as_ref()));
+        let alpn = [b"h2".to_vec()];
+        let variants = Variants::build(listed(), &resolver, &alpn, None, None)
+            .unwrap()
+            .unwrap();
+        let of = |name: Option<&str>| variants.for_name(name).map(|(params, _)| (**params).clone());
+        assert_eq!(of(Some("a.test")), Some((*strict).clone()));
+        assert_eq!(of(Some("b.test")), None);
+        assert_eq!(of(Some("x.c.test")), Some((*strict).clone()));
+        assert_eq!(of(Some("else.test")), Some((*curved).clone()));
+        assert_eq!(of(None), Some((*curved).clone()));
+        let config = |variants: &Variants, name: &str| variants.for_name(Some(name)).unwrap().1.clone();
+        assert!(Arc::ptr_eq(&config(&variants, "a.test"), &config(&variants, "c.test")));
+        assert_eq!(negotiated(&config(&variants, "a.test"), client(old, &any)), None);
+        let again = Variants::build(listed(), &resolver, &alpn, None, Some(&variants))
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&config(&variants, "a.test"), &config(&again, "a.test")));
+        let none = [(hosts(&["a.test"]), None)];
+        let built = Variants::build(
+            none.iter().map(|(hosts, params)| (hosts.as_slice(), params.as_ref())),
+            &resolver,
+            &alpn,
+            None,
+            None,
+        );
+        assert!(built.unwrap().is_none());
+
+        // HTTP/3, one configuration for a port: the curves every site allows.
+        let only = |curves: &[NamedGroup]| {
+            Arc::new(Params {
+                curves: Some(curves.to_vec()),
+                ..Params::default()
+            })
+        };
+        let (first, second) = (
+            only(&[NamedGroup::X25519, NamedGroup::secp384r1, NamedGroup::secp256r1]),
+            only(&[NamedGroup::secp256r1, NamedGroup::X25519]),
+        );
+        assert_eq!(common_curves([None, Some(&strict)].into_iter()).unwrap(), None);
+        assert_eq!(
+            common_curves([Some(&first), None, Some(&second)].into_iter()).unwrap(),
+            Some(vec![NamedGroup::X25519, NamedGroup::secp256r1])
+        );
+        let third = only(&[NamedGroup::secp384r1]);
+        assert!(common_curves([Some(&second), Some(&third)].into_iter()).is_err());
+    }
+
     #[test]
     fn certificates_go_compressed_to_clients_that_offer_it() {
         // A certificate with many names, as a site with many hosts would have.
@@ -715,7 +1120,7 @@ mod tests {
                 stamp: Vec::new(),
             }])),
         });
-        let server = Arc::new(server_config(resolver, &[b"h2"], false, None, None).unwrap());
+        let server = Arc::new(server_config(resolver, &[b"h2"], false, None, None, None).unwrap());
         assert_eq!(server.cert_compressors.len(), 2, "brotli and zlib");
 
         let client = |decompressors: Vec<&'static dyn rustls::compress::CertDecompressor>| {
@@ -807,7 +1212,7 @@ mod tests {
         // Two replicas: their own configurations and keys, made from one seed.
         let replica = |seed: Option<&[u8]>| {
             let keys = seed.map(|seed| Arc::new(crate::tickets::TicketKeys::new(seed).unwrap()));
-            Arc::new(server_config(resolver(), &[b"h2"], false, keys, None).unwrap())
+            Arc::new(server_config(resolver(), &[b"h2"], false, keys, None, None).unwrap())
         };
         let (a, b) = (replica(Some(seed)), replica(Some(seed)));
         let browser = client();

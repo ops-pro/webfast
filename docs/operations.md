@@ -214,6 +214,11 @@ example.com, www.example.com {
 - The PEM files are looked at every minute and re-read when they change (renewals); there is no
   ACME client — certbot, lego or acme.sh write the files.
 - HTTP/2 over TLS; HTTP/3 (QUIC) on the same port number over UDP, advertised with `Alt-Svc`.
+- Versions, suites and curves: TLS 1.3 and 1.2; in TLS 1.2 only ECDHE with AES-GCM or
+  ChaCha20-Poly1305 (rustls has no CBC suite, no RSA key exchange, no renegotiation and no
+  TLS 1.1 or older); the groups X25519MLKEM768, secp384r1, X25519 and secp256r1. A site that
+  must take less says so in its `tls` block — `protocols tls1.3`, `ciphers …`, `curves …`, as
+  in Caddy (docs/configuration.md, TLS versions, cipher suites and curves).
 - Client certificates (`client_auth`, docs/configuration.md): asked for per site, over TCP only;
   such a site resumes no session and has no HTTP/3.
 - Resumption: TLS 1.3 session tickets and a cache of 16 384 sessions. The ticket keys live in the
