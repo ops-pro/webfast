@@ -1731,6 +1731,315 @@ async fn http3_stops_a_stream_with_an_oversized_header_frame() {
     running.shutdown(Duration::from_secs(1)).await;
 }
 
+/// A field a client's Connection names goes before `request_header` sets one of that name: what
+/// the server set reaches the upstream, and what the client sent under that name does not.
+#[tokio::test]
+async fn a_field_the_server_sets_is_not_dropped_by_naming_it_in_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // An upstream that answers with the head it was sent.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = listener.local_addr().unwrap();
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut buffer, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let head = loop {
+                        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let sent: Vec<u8> = buffer.drain(..head).collect();
+                    let mut answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n",
+                        sent.len()
+                    )
+                    .into_bytes();
+                    answer.extend_from_slice(&sent);
+                    if socket.write_all(&answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let text = format!(":0 {{\n\trequest_header X-User alice\n\treverse_proxy {app}\n}}\n");
+    let running = server::start(load(&text)).await.unwrap();
+    let port = running.bound[0].1.port();
+    let ask = |head: &'static str| async move {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.unwrap();
+        answer.to_ascii_lowercase()
+    };
+
+    let answer = ask(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, X-User, X-Other\r\n\
+         X-User: admin\r\nX-Other: 1\r\nX-Kept: 2\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    assert!(
+        answer.contains("x-user: alice"),
+        "what the server set is there: {answer}"
+    );
+    assert!(!answer.contains("admin") && !answer.contains("x-other"), "{answer}");
+    assert!(answer.contains("x-kept: 2"), "{answer}");
+    // Without the names in Connection the same request, as it always was.
+    let answer =
+        ask("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-User: admin\r\nX-Other: 1\r\n\r\n").await;
+    assert!(
+        answer.contains("x-user: alice") && answer.contains("x-other: 1"),
+        "{answer}"
+    );
+    assert!(!answer.contains("admin"), "{answer}");
+
+    upstream.abort();
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// One request over HTTP/3 and the status it is answered with (`None`: the stream failed).
+async fn h3_status(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    request: Request<()>,
+    body: Option<&'static [u8]>,
+) -> Option<StatusCode> {
+    let mut stream = send_request.send_request(request).await.ok()?;
+    if let Some(body) = body {
+        stream.send_data(Bytes::from_static(body)).await.ok()?;
+    }
+    stream.finish().await.ok()?;
+    Some(stream.recv_response().await.ok()?.status())
+}
+
+/// What makes an HTTP/3 request malformed, and the h3 library lets through, goes no further: a
+/// Content-Length that is not the body's would be an HTTP/1.1 upstream's framing of the request
+/// (it waits for bytes that the next request on the connection then supplies), and a Connection
+/// field names fields for the proxy to drop.
+#[tokio::test]
+async fn http3_requests_with_another_length_or_a_connection_field_go_no_further() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // An upstream that reads each request as its head frames it, and counts those it has whole.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = listener.local_addr().unwrap();
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let served = counter.clone();
+            tokio::spawn(async move {
+                let (mut buffer, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let head = loop {
+                        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let fields = String::from_utf8_lossy(&buffer[..head]).to_ascii_lowercase();
+                    let length: Option<usize> = fields
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()));
+                    // A body without a length comes in chunks, to the chunk of none.
+                    let chunked = fields.contains("transfer-encoding: chunked");
+                    let whole = |buffer: &[u8]| match length {
+                        Some(length) => (buffer.len() >= head + length).then_some(head + length),
+                        None if chunked => buffer.ends_with(b"\r\n0\r\n\r\n").then_some(buffer.len()),
+                        None => Some(head),
+                    };
+                    let end = loop {
+                        if let Some(end) = whole(&buffer) {
+                            break end;
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    buffer.drain(..end);
+                    served.fetch_add(1, Ordering::Relaxed);
+                    if socket
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let (certified, dir) = self_signed();
+    let text = format!(
+        "localhost:0 {{\n\ttls {cert} {key}\n\treverse_proxy {app}\n}}\n",
+        cert = dir.path().join("cert.pem").display(),
+        key = dir.path().join("key.pem").display()
+    );
+    let running = server::start(load(&text)).await.unwrap();
+    let port = running.bound[0].1.port();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(&certified.cert, b"h3")).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = endpoint
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let ask = |method: Method, fields: &[(&str, &str)]| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("https://localhost:{port}/"));
+        for (name, value) in fields {
+            request = request.header(*name, *value);
+        }
+        request.body(()).unwrap()
+    };
+
+    // A length and no body, the stream ended with the head.
+    let status = h3_status(&mut send_request, ask(Method::POST, &[("content-length", "300")]), None).await;
+    assert_eq!(status, Some(StatusCode::BAD_REQUEST));
+    // Lengths that are not one number.
+    for fields in [
+        &[("content-length", "3"), ("content-length", "4")][..],
+        &[("content-length", "3, 3")][..],
+        &[("content-length", "+3")][..],
+    ] {
+        let status = h3_status(&mut send_request, ask(Method::POST, fields), Some(b"abc")).await;
+        assert_eq!(status, Some(StatusCode::BAD_REQUEST), "{fields:?}");
+    }
+    // One connection's own fields.
+    for field in [
+        ("connection", "x-user"),
+        ("transfer-encoding", "chunked"),
+        ("upgrade", "h2c"),
+        ("keep-alive", "timeout=5"),
+        ("te", "gzip"),
+    ] {
+        let status = h3_status(&mut send_request, ask(Method::GET, &[field]), None).await;
+        assert_eq!(status, Some(StatusCode::BAD_REQUEST), "{field:?}");
+    }
+    assert_eq!(served.load(Ordering::Relaxed), 0, "none of them reached the upstream");
+
+    // Less data than the length says, or more: the upstream is not given a request whole, and
+    // the client no answer of its.
+    for (length, body) in [("5", &b"abc"[..]), ("2", &b"abc"[..])] {
+        let status = h3_status(
+            &mut send_request,
+            ask(Method::POST, &[("content-length", length)]),
+            Some(body),
+        )
+        .await;
+        assert_ne!(status, Some(StatusCode::OK), "{length} for {body:?}");
+    }
+    assert_eq!(served.load(Ordering::Relaxed), 0, "nor these");
+
+    // What is well formed goes on as before.
+    let status = h3_status(
+        &mut send_request,
+        ask(Method::POST, &[("content-length", "3")]),
+        Some(b"abc"),
+    )
+    .await;
+    assert_eq!(status, Some(StatusCode::OK));
+    let status = h3_status(&mut send_request, ask(Method::POST, &[]), Some(b"abc")).await;
+    assert_eq!(status, Some(StatusCode::OK));
+    let status = h3_status(&mut send_request, ask(Method::GET, &[("te", "trailers")]), None).await;
+    assert_eq!(status, Some(StatusCode::OK));
+    assert_eq!(served.load(Ordering::Relaxed), 3);
+
+    drop(send_request);
+    drive.abort();
+    upstream.abort();
+    endpoint.close(0u32.into(), b"done");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A handshake is under way until its client has completed it, and past 64 of them an address
+/// that has not proven itself is sent a Retry instead of a handshake: packets from addresses that
+/// are not the sender's cost the server no handshake, and a real client only one more round trip.
+#[tokio::test]
+async fn quic_handshakes_left_open_get_a_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (certified, dir) = self_signed();
+    let text = format!(
+        "localhost:0 {{\n\ttls {cert} {key}\n\trespond \"ok\"\n}}\n",
+        cert = dir.path().join("cert.pem").display(),
+        key = dir.path().join("key.pem").display()
+    );
+    let running = server::start(load(&text)).await.unwrap();
+    let port = running.bound[0].1.port();
+    let server = SocketAddr::from(([127, 0, 0, 1], port));
+
+    // Between the clients and the server, a relay that keeps the server's answers: no handshake
+    // through it completes, as none does for a sender that wrote another's address. It counts
+    // the answers by their kind (a long header's type: 0b11 is Retry).
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relayed = relay.local_addr().unwrap();
+    let onward = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let retries = Arc::new(AtomicUsize::new(0));
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let (seen_retries, seen_handshakes) = (retries.clone(), handshakes.clone());
+    let relaying = tokio::spawn(async move {
+        let (mut out, mut back) = ([0u8; 2048], [0u8; 2048]);
+        loop {
+            tokio::select! {
+                Ok((n, _)) = relay.recv_from(&mut out) => {
+                    let _ = onward.send_to(&out[..n], server).await;
+                }
+                Ok((n, _)) = onward.recv_from(&mut back) => {
+                    if n > 0 && back[0] & 0x80 != 0 {
+                        let kind = if back[0] & 0x30 == 0x30 { &seen_retries } else { &seen_handshakes };
+                        kind.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(&certified.cert, b"h3")).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    // A hundred handshakes begun and never completed.
+    let begun: Vec<_> = (0..100)
+        .map(|_| endpoint.connect(relayed, "localhost").unwrap())
+        .collect();
+    let since = Instant::now();
+    while retries.load(Ordering::Relaxed) == 0 && since.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        retries.load(Ordering::Relaxed) > 0,
+        "no Retry for a hundred handshakes left open ({} answered with a handshake)",
+        handshakes.load(Ordering::Relaxed)
+    );
+    assert!(handshakes.load(Ordering::Relaxed) > 0, "the first of them are answered");
+
+    // A client at its own address, meanwhile: its Retry answered, it is served.
+    let conn = tokio::time::timeout(Duration::from_secs(5), endpoint.connect(server, "localhost").unwrap())
+        .await
+        .expect("a client that answers its Retry connects")
+        .unwrap();
+    let (status, body) = h3_request(conn, Method::GET, port).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+    drop(begun);
+    relaying.abort();
+    endpoint.close(0u32.into(), b"done");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
 #[tokio::test]
 async fn both_runtimes_serve_and_shut_down() {
     for (per_core, workers) in [(true, None), (true, Some(1)), (false, None)] {

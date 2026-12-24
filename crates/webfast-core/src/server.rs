@@ -488,6 +488,11 @@ pub async fn handle_with_log(connection: Arc<ConnState>, request: Request<Body>)
     if !internal && crate::handler::bad_host(&parts) {
         return (refused(&connection.state, version, StatusCode::BAD_REQUEST), None);
     }
+    // The fields the client's Connection names are its connection's own: gone before anything
+    // reads the request or sets a field of the same name (HTTP/2 and HTTP/3 have no such field).
+    if !internal {
+        crate::proxy::settle_connection(&mut parts.headers);
+    }
     // A Host served with another certificate than the connection's gets 421 (RFC 9110 §15.5.20).
     let misdirected = !internal && connection.state.misdirected(&connection.info, &parts);
     // The site, in the connection's routing (WEB_RELOAD=lazy, drain) or in the port's as it is now; what

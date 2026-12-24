@@ -919,11 +919,18 @@ impl HeaderOp {
     /// Applies the operation; dynamic values need `ctx` (without it they are skipped).
     pub fn apply(&self, ctx: Option<&Ctx>, headers: &mut HeaderMap) {
         match self {
-            HeaderOp::Set(n, v) => {
-                if let Some(v) = v.get(ctx) {
+            HeaderOp::Set(n, v) => match v.get(ctx) {
+                Some(v) => {
                     headers.insert(n.clone(), v);
                 }
-            }
+                // Filled in to what no field can hold (a line break): the field goes, rather
+                // than stay as it came. `header_up X-Tenant {re.t.1}` must not leave the
+                // client's own X-Tenant in place for a path written to make the value invalid.
+                None if ctx.is_some() => {
+                    headers.remove(n);
+                }
+                None => {}
+            },
             HeaderOp::Add(n, v) => {
                 if let Some(v) = v.get(ctx) {
                     headers.append(n.clone(), v);
@@ -983,8 +990,12 @@ impl RenderedOp {
                 headers.remove(n);
             }
             RenderedOp::DeletePrefix(prefix) => delete_prefix(headers, prefix),
-            // A value that is not a valid header value after filling in placeholders: skipped.
-            RenderedOp::Set(_, None) | RenderedOp::Add(_, None) | RenderedOp::Default(_, None) => {}
+            // A value that is not a valid header value after filling in placeholders: a field
+            // to be set goes (what is there is not what was to be), one to be added is not.
+            RenderedOp::Set(n, None) => {
+                headers.remove(n);
+            }
+            RenderedOp::Add(_, None) | RenderedOp::Default(_, None) => {}
         }
     }
 }
@@ -1725,6 +1736,42 @@ mod tests {
         let again = c.fail(StatusCode::NOT_FOUND, None);
         assert!(again.extensions().get::<Failed>().is_some());
         assert!(again.extensions().get::<SentRequest>().is_none());
+    }
+
+    /// A field to be set whose value, filled in, is none a field can hold goes: the client's own
+    /// field of that name is not what reaches the upstream in its place.
+    #[test]
+    fn a_field_set_to_what_no_field_holds_goes() {
+        let name = HeaderName::from_static("x-tenant");
+        let value = |text: &str| Value::new(crate::placeholder::Template::parse(text).unwrap()).unwrap();
+        // `{path}` is filled in decoded: a line feed in it is no header value.
+        let set = HeaderOp::Set(name.clone(), value("{path}"));
+        let add = HeaderOp::Add(name.clone(), value("{path}"));
+        let from = |path: &str| {
+            let c = ctx(path);
+            let mut headers = HeaderMap::new();
+            headers.insert(name.clone(), HeaderValue::from_static("the-clients-own"));
+            (c, headers)
+        };
+        let (c, mut headers) = from("/acme");
+        set.apply(Some(&c), &mut headers);
+        assert_eq!(headers["x-tenant"], "/acme");
+        for (applied, left) in [(&set, None), (&add, Some("the-clients-own"))] {
+            let (c, mut headers) = from("/a%0Ab");
+            applied.apply(Some(&c), &mut headers);
+            assert_eq!(headers.get("x-tenant").map(|v| v.to_str().unwrap()), left);
+            let (c, mut headers) = from("/a%0Ab");
+            applied.render(&c).apply(&mut headers);
+            assert_eq!(
+                headers.get("x-tenant").map(|v| v.to_str().unwrap()),
+                left,
+                "rendered first"
+            );
+        }
+        // Without a request there is nothing to fill in, and nothing is touched.
+        let (_, mut headers) = from("/acme");
+        set.apply(None, &mut headers);
+        assert_eq!(headers["x-tenant"], "the-clients-own");
     }
 
     #[tokio::test]

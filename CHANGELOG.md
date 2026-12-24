@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **The server read against the attacks a web server meets**, and what was found written down:
+  docs/security.md has each kind — floods and slow clients, each version of HTTP, TLS, the
+  proxy, the cache, the files, the checks — with what the server does about it by default, what
+  it does when told to, and what is left open, in order of weight. Five of the things found are
+  closed here:
+  - **HTTP/3: a Content-Length that is not the body's.** The HTTP/3 library does not compare
+    them, and the length went on to an HTTP/1.1 upstream as the request's framing: a request
+    that declared 300 bytes and sent none left the upstream waiting for bytes the next request
+    on that connection then supplied — another client's request read as this one's body
+    (request smuggling). Such a request is refused now (400), a body that turns out shorter or
+    longer than declared fails where it does, and a request with `Connection`,
+    `Transfer-Encoding`, `Upgrade`, `Keep-Alive` or a `TE` other than `trailers` is refused as
+    HTTP/2's are (RFC 9114, 4.2).
+  - **`Upgrade: h2c` through `reverse_proxy`.** Any upgrade was tunnelled, so an upstream that
+    takes HTTP/2 that way left the client speaking HTTP/2 to it over the tunnel, past every
+    route, check and limit ("h2c smuggling"). An upgrade that names `h2c` is not tunnelled, and
+    `HTTP2-Settings` goes to no upstream.
+  - **A field dropped by naming it in `Connection`.** The fields a request's `Connection` names
+    are the client's connection's own and were taken off when the proxy sent the request — by
+    name, after the checks had run: `Connection: close, X-User` dropped the `X-User` that
+    `request_header`, or a token's claim, had just set, and an application that reads a missing
+    field as "nobody" or "trusted" saw that. They are taken off as the request comes in, before
+    anything reads or sets them.
+  - **`header_up` and `request_header` to a value no field can hold** (a placeholder filled in
+    with a line break, `{path}` for `/a%0Ab`) left the field as the client had sent it. The
+    field is removed.
+  - **QUIC: the Retry that never came.** Past 64 handshakes under way an address is to prove
+    itself first (docs/operations.md, Limits), but a handshake stopped being counted the moment
+    it began, so the count stayed at zero and a flood of first packets from forged addresses
+    was answered with a handshake each. Counted until the client completes it now; and a
+    handshake has 10 s, as over TCP (it had the idle time, 30 s).
 - **`protocols`, `ciphers` and `curves` in a site's `tls` block**, as Caddy reads them: the TLS
   versions (`tls1.2`, `tls1.3`), the TLS 1.2 suites and the key exchange groups a site's
   handshakes may use. The defaults stay as they were (TLS 1.2 and 1.3, every suite and group
@@ -16,6 +47,14 @@
 
 Worth knowing:
 
+- A field a request's `Connection` names is gone before the routes: a matcher, a check or a
+  log that read it there (`Connection: close, Authorization` and a `header Authorization *`
+  matcher) no longer finds it. The upstream never got it.
+- A WebSocket-style upgrade to `h2c` is answered by the upstream as a plain request, without
+  the upgrade. `h2c://` upstreams and `protocols h2c` are as they were: both are HTTP/2 from
+  the first byte, not an upgrade.
+- An HTTP/3 request with `Connection`, `Transfer-Encoding`, `Upgrade` or `Keep-Alive`, or with
+  a Content-Length that is not one number, gets 400. No browser sends one.
 - A `tls` block with `protocols`, `ciphers` or `curves` was an error at start, and now loads.
 - For code written against `webfast-core`: `config::Site` has `tls_params`;
   `tls::server_config` takes a site's `tls::Params`; `client_auth::Base` has `params`, and

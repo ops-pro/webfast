@@ -37,7 +37,8 @@ any request — and, as a request without a body, to another upstream when the c
 (`lb_retries`, `lb_try_duration`) — and when the upstream answers 101 the two connections are
 joined and copied both ways until either side closes. Any other answer reaches the client as it
 is; a 101 that switches to another protocol than the one asked for, or names none, is refused
-with 502.
+with 502. An upgrade to `h2c` is never passed on: the upstream gets the request without it (a
+tunnel to its HTTP/2 would carry requests past every route and check).
 
 Over HTTP/2 a browser opens a WebSocket as a stream of the connection it already has (RFC 8441;
 Chrome and Firefox do), so a page's sockets cost no connection and no TLS handshake of their
@@ -547,7 +548,9 @@ revocation {
   `{http.request.tls.client.public_key}`, `…public_key_sha256` and
   `…san.dns_names`, `…san.emails`, `…san.ips`, `…san.uris` (all of a kind, comma-separated, or
   one by its index: `…san.dns_names.0`). Empty when the client showed none. With `mode request`
-  and `require` they describe a certificate nobody verified.
+  and `require` they describe a certificate nobody verified. The PEM form has line breaks, which
+  no header can hold: `header_up X-Client-Cert {tls_client_certificate_pem}` sends no such
+  header (and removes the client's own); `…der_base64` is the one for a header.
 - **Routes by certificate.** Caddy's matchers `vars` and `vars_regexp` choose a route by what
   a placeholder holds — the certificate's or any other:
 
@@ -1225,6 +1228,11 @@ Those an answer shows are checked by `compat/`:
   wildcards), has no `tls internal`, in a `tls { … }` block only `protocols`, `ciphers`, `curves` and `client_auth`, no on-demand TLS, and orders one
   certificate at a time; a host whose certificate is not there yet gets no certificate at all in a
   handshake (Caddy serves none either, but answers plain HTTP meanwhile).
+- A header a request's `Connection` names (`Connection: close, X-User`) is removed as the request
+  comes in, so no matcher, check or `request_header` meets it; Caddy removes it when the proxy
+  sends the request, by name, with whatever was set under that name meanwhile. `request_header`
+  and `header_up` to a value no header can hold (a placeholder filled in with a line break)
+  remove the header; Caddy fails such a request at the proxy.
 - `client_auth` (Client certificates): the pool sources are `file`, `inline` and `http`, with
   `refresh`, `max_stale` and `revocation` as webfast's own; a site with it has no HTTP/3 and
   resumes no TLS session; and a request for it over a connection opened for another site gets

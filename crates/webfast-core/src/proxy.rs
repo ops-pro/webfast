@@ -126,6 +126,9 @@ fn is_hop(name: &str) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
+            // HTTP/2's own for its upgrade from HTTP/1.1 (RFC 7540, 3.2.1), which no client may
+            // carry through a proxy (`upgrade_of`): never forwarded, listed in Connection or not.
+            | "http2-settings"
     )
 }
 
@@ -246,6 +249,60 @@ pub fn remove_lookalikes<S: AsRef<str>>(headers: &mut HeaderMap, names: &[S]) {
     }
 }
 
+/// Whether a token of a Connection field is one the server reads itself or drops as hop-by-hop
+/// anyway (`is_hop`, in any case of letters), or `close`.
+fn is_hop_token(token: &str) -> bool {
+    const TOKENS: [&str; 12] = [
+        "close",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "http2-settings",
+        "connection",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "trailer",
+        "transfer-encoding",
+        "alt-svc",
+    ];
+    TOKENS.iter().any(|known| token.eq_ignore_ascii_case(known))
+}
+
+/// A request's Connection field as it comes in. The other fields it names are the client's
+/// connection's own (RFC 9110, 7.6.1) and go here, before any route, check or module reads the
+/// request; the field is left with the hop-by-hop names alone. Done at the proxy instead, as a
+/// field's name was all there was to go by, a client that named a field a check sets after it
+/// (a token's claim, `request_header`, the filter's) had that one dropped on its way to the
+/// upstream ("hop-by-hop header abuse"). Host and Content-Length are never taken: the server
+/// has routed and framed the request by them, and a client does not undo that by a name.
+pub(crate) fn settle_connection(headers: &mut HeaderMap) {
+    // Nearly every request: no such field, or `keep-alive`, `close`, `upgrade`.
+    if headers.get_all(CONNECTION).iter().flat_map(listed).all(is_hop_token) {
+        return;
+    }
+    let values: Vec<HeaderValue> = headers.get_all(CONNECTION).iter().cloned().collect();
+    let mut kept = String::new();
+    for token in values.iter().flat_map(listed) {
+        if is_hop_token(token) {
+            if !kept.is_empty() {
+                kept.push_str(", ");
+            }
+            kept.push_str(token);
+        } else if !token.eq_ignore_ascii_case("host") && !token.eq_ignore_ascii_case("content-length") {
+            headers.remove(token);
+        }
+    }
+    match HeaderValue::from_str(&kept) {
+        Ok(value) if !kept.is_empty() => {
+            headers.insert(CONNECTION, value);
+        }
+        _ => {
+            headers.remove(CONNECTION);
+        }
+    }
+}
+
 /// Takes the hop-by-hop fields and those the Connection field lists off a response. One pass over
 /// the names present (a response has 5–10, with none or two of them: `Connection: keep-alive` and
 /// its `Keep-Alive`) instead of a probe for each name that could be there, the names found kept
@@ -278,14 +335,26 @@ pub(crate) fn remove_hop_headers(headers: &mut HeaderMap) {
 }
 
 /// The protocol a request asks to switch to (`Connection: upgrade` and an `Upgrade` field), e.g.
-/// `websocket`.
+/// `websocket`. Never `h2c`: an upstream that took that upgrade would leave the client speaking
+/// HTTP/2 to it through the tunnel, every request after the first past the routes, the checks
+/// and the log ("h2c smuggling"). HTTP/2 to an upstream is the proxy's own to speak
+/// (`transport http { versions }`); such a request goes on as an ordinary one, its Upgrade
+/// dropped as hop-by-hop.
 fn upgrade_of(headers: &HeaderMap) -> Option<HeaderValue> {
     let upgrades = headers
         .get_all(CONNECTION)
         .iter()
         .flat_map(listed)
         .any(|name| name.eq_ignore_ascii_case("upgrade"));
-    if upgrades { headers.get(UPGRADE).cloned() } else { None }
+    if !upgrades {
+        return None;
+    }
+    let h2c = headers
+        .get_all(UPGRADE)
+        .iter()
+        .flat_map(listed)
+        .any(|protocol| protocol.eq_ignore_ascii_case("h2c"));
+    if h2c { None } else { headers.get(UPGRADE).cloned() }
 }
 
 fn is_websocket(protocol: &HeaderValue) -> bool {
@@ -1353,6 +1422,80 @@ mod tests {
         assert!(asks(&[("connection", "upgraded"), ("upgrade", "websocket")]).is_none());
         assert!(asks(&[("connection", "upgrade")]).is_none());
         assert!(asks(&[("upgrade", "websocket")]).is_none());
+    }
+
+    /// The fields a client's Connection names go as the request comes in, so that one a check
+    /// sets later stays on its way to the upstream.
+    #[test]
+    fn a_field_named_in_connection_goes_before_any_check_sets_it() {
+        let mut ctx = ctx_from(
+            "203.0.113.9:4000",
+            false,
+            &[
+                ("connection", "Keep-Alive, X-User, X-Tenant"),
+                ("connection", "upgrade, host,Content-Length, not a name"),
+                ("x-user", "admin"),
+                ("x-tenant", "forged"),
+                ("content-length", "5"),
+                ("upgrade", "websocket"),
+                ("keep-alive", "timeout=5"),
+            ],
+        );
+        settle_connection(&mut ctx.req.headers);
+        let headers = &ctx.req.headers;
+        assert!(
+            !headers.contains_key("x-user") && !headers.contains_key("x-tenant"),
+            "{headers:?}"
+        );
+        assert_eq!(headers["connection"], "Keep-Alive, upgrade");
+        assert_eq!(headers["host"], "example.test");
+        assert_eq!(headers["content-length"], "5");
+        assert_eq!(headers["upgrade"], "websocket", "the server reads it");
+        // What a check sets after that (a token's claim) reaches the upstream.
+        ctx.req.headers.insert("x-user", HeaderValue::from_static("alice"));
+        assert_eq!(to_upstream(&ctx)["x-user"], "alice");
+
+        // The usual fields are left as they are.
+        for usual in ["keep-alive", "close", "Upgrade", "keep-alive, Upgrade", "TE, close"] {
+            let mut ctx = ctx_from("203.0.113.9:4000", false, &[("connection", usual), ("x-user", "bob")]);
+            settle_connection(&mut ctx.req.headers);
+            assert_eq!(ctx.req.headers["connection"], usual);
+            assert_eq!(ctx.req.headers["x-user"], "bob");
+        }
+        // Nothing but names of its own: the field goes with them.
+        let mut ctx = ctx_from(
+            "203.0.113.9:4000",
+            false,
+            &[("connection", "x-user"), ("x-user", "bob")],
+        );
+        settle_connection(&mut ctx.req.headers);
+        assert!(!ctx.req.headers.contains_key("connection") && !ctx.req.headers.contains_key("x-user"));
+    }
+
+    /// An upgrade to HTTP/2 is never tunnelled: the client would speak to the upstream past
+    /// every route and check. Its settings field goes to no upstream either.
+    #[test]
+    fn an_upgrade_to_h2c_is_not_passed_on() {
+        let ctx = |headers: &[(&str, &str)]| ctx_from("203.0.113.9:4000", false, headers);
+        for upgrade in ["h2c", "H2C", "h2c, websocket", "websocket, h2c", "websocket,H2c"] {
+            let ctx = ctx(&[
+                ("connection", "Upgrade"),
+                ("upgrade", upgrade),
+                ("http2-settings", "AAMAAABkAARAAAAAAAIAAAAA"),
+            ]);
+            assert!(upgrade_of(&ctx.req.headers).is_none(), "{upgrade}");
+            let sent = forwardable_headers(&ctx, 0);
+            assert!(
+                !sent.contains_key("http2-settings") && !sent.contains_key("upgrade"),
+                "{sent:?}"
+            );
+        }
+        // The field is this hop's whether Connection lists it or not.
+        let listed = ctx(&[("connection", "Upgrade, HTTP2-Settings"), ("http2-settings", "AAMA")]);
+        assert!(!forwardable_headers(&listed, 0).contains_key("http2-settings"));
+        // Other protocols go on as they did.
+        let other = ctx(&[("connection", "upgrade"), ("upgrade", "websocket")]);
+        assert_eq!(upgrade_of(&other.req.headers).unwrap(), "websocket");
     }
 
     #[test]

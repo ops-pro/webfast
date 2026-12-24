@@ -36,6 +36,11 @@ use tokio::sync::watch;
 /// (one more round trip for them; spoofed addresses never complete it, so they cost no handshake).
 const RETRY_ABOVE: usize = 64;
 
+/// How long a handshake may take (what one over TCP has, src/server.rs `accept_loop`): a client
+/// that has not completed it by then loses the connection, and with it its place among the open
+/// ones and among the handshakes under way.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
 pub async fn serve(
     endpoint: quinn::Endpoint,
     state: Arc<ServerState>,
@@ -83,10 +88,12 @@ pub async fn serve(
             continue;
         };
         let stop = local_stop.subscribe();
-        let handshakes = handshakes.clone();
+        // Counted here, not in its task: the next packet of a burst is weighed against it.
+        handshakes.fetch_add(1, Ordering::AcqRel);
+        let handshake = Handshake(handshakes.clone());
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = connection(incoming, remote, state, stop, limits, handshakes, permit).await {
+            if let Err(e) = connection(incoming, remote, state, stop, limits, handshake, permit).await {
                 tracing::debug!(error = %e, "HTTP/3 connection ended with an error");
             }
         });
@@ -108,31 +115,38 @@ async fn connection(
     state: Arc<ServerState>,
     mut stop: watch::Receiver<bool>,
     limits: Limits,
-    handshakes: Arc<AtomicUsize>,
+    handshake: Handshake,
     permit: Permit,
 ) -> Result<(), BoxError> {
     // The connection's place, kept to its end; a tunnel on one of its streams takes one of its
     // own from it (src/guard.rs `Place::tunnel`).
     let activity = Activity::new();
     let place = Place::new(permit, stop.clone(), activity.clone());
-    handshakes.fetch_add(1, Ordering::AcqRel);
-    let handshake = Handshake(handshakes);
     // `confirmed`: the handshake has completed; until then requests are early data. With 0-RTT the
-    // completion is awaited in the connection's own loop below, no task of its own.
+    // completion is awaited in the connection's own loop below, no task of its own. A server has
+    // its connection at once (quinn's `into_0rtt` gives one before the client has answered), so
+    // the handshake stays counted until that completion, not until here: a client that never
+    // answers, an address that is not its own, is what the count and Retry are for.
     let (conn, accepted) = match incoming.accept()?.into_0rtt() {
-        Ok((conn, accepted)) => (conn, Some(accepted)),
-        Err(connecting) => (tokio::time::timeout(limits.read_header, connecting).await??, None),
+        Ok((conn, accepted)) => (conn, Some((accepted, handshake))),
+        Err(connecting) => {
+            let conn = tokio::time::timeout(HANDSHAKE, connecting).await??;
+            drop(handshake);
+            (conn, None)
+        }
     };
     let mut confirmed = accepted.is_none();
     let mut accepted = std::pin::pin!(async move {
         match accepted {
-            Some(accepted) => {
+            Some((accepted, handshake)) => {
+                // Completed, or the connection lost.
                 accepted.await;
+                drop(handshake);
             }
             None => std::future::pending().await,
         }
     });
-    drop(handshake);
+    let mut handshake_due = std::pin::pin!(tokio::time::sleep(HANDSHAKE));
     // The name the handshake asked for, for the Host check (src/server.rs `misdirected`).
     let sni = conn
         .handshake_data()
@@ -148,14 +162,16 @@ async fn connection(
     // the tunnel's (`tunnel`). What a tunnel needs of its connection, for the requests to take.
     let tunnels = crate::server::stream_websocket().then(|| Arc::new((place.clone(), quic.clone())));
     // Headers past `max_header_size` get 431 from h3; a frame may still hold them encoded.
-    let mut h3 = h3::server::builder()
+    // Under the handshake's time as well: whatever of this waits for the client waits no longer.
+    let mut builder = h3::server::builder();
+    builder
         .max_field_section_size(limits.max_header as u64)
-        .enable_extended_connect(tunnels.is_some())
-        .build::<_, Bytes>(crate::h3limit::Connection::new(
-            conn,
-            limits.h3_frame.max(limits.max_header as u64),
-        ))
-        .await?;
+        .enable_extended_connect(tunnels.is_some());
+    let building = builder.build::<_, Bytes>(crate::h3limit::Connection::new(
+        conn,
+        limits.h3_frame.max(limits.max_header as u64),
+    ));
+    let mut h3 = tokio::time::timeout(HANDSHAKE, building).await??;
     let mut stopping = *stop.borrow();
     if stopping {
         h3.shutdown(0).await?;
@@ -210,6 +226,11 @@ async fn connection(
             },
             // 0-RTT: the handshake completed; requests from here on are not early data.
             () = &mut accepted, if !confirmed => confirmed = true,
+            // Not completed in its time: the connection goes.
+            () = &mut handshake_due, if !confirmed => {
+                quic.close(0u32.into(), b"handshake timed out");
+                break;
+            }
             changed = stop.changed(), if !stopping => {
                 stopping = true;
                 if changed.is_ok() {
@@ -291,6 +312,11 @@ async fn request(
     }
     let head = request.method() == Method::HEAD;
     let (mut parts, ()) = request.into_parts();
+    // Malformed (RFC 9114, 4.1.2 and 4.2) in what the library lets through: answered 400, and
+    // nothing of it goes further.
+    let Ok(declared) = declared_length(&parts.headers) else {
+        return refuse(send, &limits).await;
+    };
     if early {
         parts
             .headers
@@ -317,7 +343,11 @@ async fn request(
             upgrade = Some((taken, recv, tunnels));
             crate::body::empty()
         }
-        None => RecvBody::body(recv),
+        None => match RecvBody::body(recv, declared) {
+            Some(body) => body,
+            // Ended already, with less than its Content-Length.
+            None => return refuse(send, &limits).await,
+        },
     };
     let request = crate::server::stall_limited(Request::from_parts(parts, body), limits.stall);
     let (response, log) = if hints {
@@ -551,26 +581,95 @@ fn safe_early(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// The length an HTTP/3 request declares for its body, and `Err` for a request that is malformed
+/// in what the h3 library does not look at (h2 refuses the same for HTTP/2): a field that is one
+/// connection's own (RFC 9114, 4.2: Connection, Keep-Alive, Proxy-Connection, Transfer-Encoding,
+/// Upgrade, a TE other than `trailers`), or a Content-Length that is not one number (4.1.2). A
+/// Connection field would name fields for the proxy to drop, another's check's among them; a
+/// length that is not the body's would go to an HTTP/1.1 upstream as the request's framing.
+fn declared_length(headers: &http::HeaderMap) -> Result<Option<u64>, ()> {
+    use http::header::{CONTENT_LENGTH, TE};
+    if headers.contains_key(CONNECTION)
+        || headers.contains_key(TRANSFER_ENCODING)
+        || headers.contains_key(UPGRADE)
+        || headers.contains_key("keep-alive")
+        || headers.contains_key("proxy-connection")
+        || headers.get_all(TE).iter().any(|value| value != "trailers")
+    {
+        return Err(());
+    }
+    let mut declared = None;
+    for value in headers.get_all(CONTENT_LENGTH) {
+        let digits = value.as_bytes();
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(());
+        }
+        let length = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or(())?;
+        if declared.is_some_and(|other| other != length) {
+            return Err(());
+        }
+        declared = Some(length);
+    }
+    Ok(declared)
+}
+
+/// The answer to a malformed request: 400, the stream closed.
+async fn refuse(mut send: RequestStream<h3_quinn::SendStream<Bytes>, Bytes>, limits: &Limits) -> Result<(), BoxError> {
+    let mut response = Response::new(());
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    response.headers_mut().insert(DATE, crate::date::now());
+    within(limits, send.send_response(response)).await?;
+    within(limits, send.finish()).await?;
+    Ok(())
+}
+
 /// The request body as it arrives on the QUIC stream (trailers are not passed on).
 struct RecvBody {
     stream: RequestStream<crate::h3limit::RecvStream, Bytes>,
     /// Data the look at the stream's end (`new`) found already there.
     first: Option<Bytes>,
     done: bool,
+    /// What is left of the request's Content-Length: the data must add up to it (RFC 9114,
+    /// 4.1.2), and a body that does not is an error to whoever reads it. An upstream's
+    /// connection ends with it, where it would have been left waiting for the rest.
+    left: Option<u64>,
 }
 
 impl RecvBody {
     /// The body of a request stream: the empty body, with no allocation, when the stream has
     /// already ended (a GET's does, with its headers); otherwise the stream as it arrives.
-    fn body(mut stream: RequestStream<crate::h3limit::RecvStream, Bytes>) -> Body {
+    /// `None` for a stream that has ended without the `declared` length.
+    fn body(mut stream: RequestStream<crate::h3limit::RecvStream, Bytes>, declared: Option<u64>) -> Option<Body> {
         // One look without waiting (nothing is woken): what is there is kept for the first poll.
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let (first, done) = match stream.poll_recv_data(&mut cx) {
-            Poll::Ready(Ok(None)) => return crate::body::empty(),
+            Poll::Ready(Ok(None)) => return declared.is_none_or(|length| length == 0).then(crate::body::empty),
             Poll::Ready(Ok(Some(mut buf))) => (Some(buf.copy_to_bytes(buf.remaining())), false),
             Poll::Ready(Err(_)) | Poll::Pending => (None, false),
         };
-        boxed(RecvBody { stream, first, done })
+        Some(boxed(RecvBody {
+            stream,
+            first,
+            done,
+            left: declared,
+        }))
+    }
+
+    /// A piece of the body, counted against the declared length.
+    fn counted(&mut self, bytes: Bytes) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if let Some(left) = &mut self.left {
+            match left.checked_sub(bytes.len() as u64) {
+                Some(rest) => *left = rest,
+                None => {
+                    self.done = true;
+                    return Poll::Ready(Some(Err("more data than the request's Content-Length".into())));
+                }
+            }
+        }
+        Poll::Ready(Some(Ok(Frame::data(bytes))))
     }
 }
 
@@ -583,16 +682,21 @@ impl http_body::Body for RecvBody {
             return Poll::Ready(None);
         }
         if let Some(first) = self.first.take() {
-            return Poll::Ready(Some(Ok(Frame::data(first))));
+            return self.counted(first);
         }
         match ready!(self.stream.poll_recv_data(cx)) {
             Ok(Some(mut buf)) => {
                 let bytes = buf.copy_to_bytes(buf.remaining());
-                Poll::Ready(Some(Ok(Frame::data(bytes))))
+                self.counted(bytes)
             }
             Ok(None) => {
                 self.done = true;
-                Poll::Ready(None)
+                match self.left {
+                    Some(left) if left > 0 => {
+                        Poll::Ready(Some(Err("the request ended before its Content-Length".into())))
+                    }
+                    _ => Poll::Ready(None),
+                }
             }
             Err(e) => {
                 self.done = true;
@@ -619,5 +723,40 @@ mod tests {
         assert!(!safe_early(&Method::PUT));
         assert!(!safe_early(&Method::DELETE));
         assert!(!safe_early(&Method::PATCH));
+    }
+
+    #[test]
+    fn what_makes_an_http3_request_malformed() {
+        let of = |fields: &[(&str, &str)]| {
+            let mut headers = http::HeaderMap::new();
+            for (name, value) in fields {
+                headers.append(
+                    HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            declared_length(&headers)
+        };
+        assert_eq!(of(&[("accept", "*/*")]), Ok(None));
+        assert_eq!(of(&[("content-length", "0")]), Ok(Some(0)));
+        assert_eq!(of(&[("content-length", "300"), ("te", "trailers")]), Ok(Some(300)));
+        assert_eq!(of(&[("content-length", "7"), ("content-length", "7")]), Ok(Some(7)));
+        // A length that is not one number.
+        for length in ["", "+7", "7, 7", "0x10", " 7", "7 ", "-1", "99999999999999999999999"] {
+            assert_eq!(of(&[("content-length", length)]), Err(()), "{length:?}");
+        }
+        assert_eq!(of(&[("content-length", "7"), ("content-length", "8")]), Err(()));
+        // One connection's own fields.
+        for (name, value) in [
+            ("connection", "x-user"),
+            ("keep-alive", "timeout=5"),
+            ("proxy-connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "h2c"),
+            ("te", "gzip"),
+            ("te", "trailers, deflate"),
+        ] {
+            assert_eq!(of(&[(name, value)]), Err(()), "{name}: {value}");
+        }
     }
 }
