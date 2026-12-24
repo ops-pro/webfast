@@ -1,0 +1,493 @@
+angie/atom	Angie 1.11.7
+angie/atom	Angie 1.11.8
+angie/atom	Angie 1.12.0
+angie/atom	Angie 1.12.1
+angie/atom	Angie 1.12.2
+angie/atom	Angie 1.12.3
+angie/atom	Angie 1.12.4
+angie/atom	Angie 1.12.5
+angie/atom	Angie 1.12.6
+angie/atom	Angie 1.12.7
+angie/cve	CVE-2023-44487
+angie/cve	CVE-2024-24989
+angie/cve	CVE-2024-24990
+angie/cve	CVE-2024-31079
+angie/cve	CVE-2024-32760
+angie/cve	CVE-2024-34161
+angie/cve	CVE-2024-35200
+angie/cve	CVE-2024-7347
+angie/cve	CVE-2025-23419
+angie/cve	CVE-2025-53859
+angie/cve	CVE-2026-101019
+angie/cve	CVE-2026-101025
+angie/cve	CVE-2026-113425
+angie/cve	CVE-2026-120967
+angie/cve	CVE-2026-121810
+angie/cve	CVE-2026-123007
+angie/cve	CVE-2026-123633
+angie/cve	CVE-2026-123634
+angie/cve	CVE-2026-123640
+angie/cve	CVE-2026-125283
+angie/cve	CVE-2026-132779
+angie/cve	CVE-2026-137663
+angie/cve	CVE-2026-141128
+angie/cve	CVE-2026-141132
+angie/cve	CVE-2026-141133
+angie/cve	CVE-2026-141135
+angie/cve	CVE-2026-141138
+angie/cve	CVE-2026-15176
+angie/cve	CVE-2026-1642
+angie/cve	CVE-2026-27651
+angie/cve	CVE-2026-27654
+angie/cve	CVE-2026-27784
+angie/cve	CVE-2026-28753
+angie/cve	CVE-2026-28755
+angie/cve	CVE-2026-32647
+angie/cve	CVE-2026-40460
+angie/cve	CVE-2026-40701
+angie/cve	CVE-2026-42055
+angie/cve	CVE-2026-42533
+angie/cve	CVE-2026-42934
+angie/cve	CVE-2026-42945
+angie/cve	CVE-2026-42946
+angie/cve	CVE-2026-48142
+angie/cve	CVE-2026-56434
+angie/cve	CVE-2026-60005
+angie/cve	CVE-2026-90439
+angie/cve	CVE-2026-9256
+angie/cve	CVE-2026-93479
+angie/cve	CVE-2026-95101
+angie/cve	CVE-2026-97205
+angie/cve	CVE-2026-97629
+aws-lc-rs/ghsa	GHSA-394x-vwmw-crm3
+aws-lc-rs/ghsa	GHSA-65p9-r9h6-22vj
+aws-lc-rs/ghsa	GHSA-9f94-5g5w-gf6r
+aws-lc-rs/ghsa	GHSA-hfpc-8r3f-gw53
+aws-lc-rs/ghsa	GHSA-vw5v-4f2q-w9xf
+aws-lc-rs/ghsa	GHSA-xv35-xp83-5wrf
+aws-lc/ghsa	GHSA-3jrg-j22w-mpmc
+aws-lc/ghsa	GHSA-cfwj-9wp5-wqvp
+aws-lc/ghsa	GHSA-frmv-5gcm-jwxh
+aws-lc/ghsa	GHSA-h63c-583w-4qfw
+aws-lc/ghsa	GHSA-jchq-39cv-q4wj
+aws-lc/ghsa	GHSA-q87m-xr7j-vrww
+caddy/atom	v2.11.0
+caddy/atom	v2.11.1
+caddy/atom	v2.11.2
+caddy/atom	v2.11.3
+caddy/atom	v2.11.4
+caddy/atom	v2.11.5
+caddy/atom	v2.11.6
+caddy/atom	v2.11.7
+caddy/atom	v2.11.8
+caddy/atom	v2.11.9
+caddy/ghsa	GHSA-25cw-38mq-q7m6
+caddy/ghsa	GHSA-69hv-5jfc-mvmv
+caddy/ghsa	GHSA-78xx-29qj-496p
+caddy/ghsa	GHSA-88g7-23pf-hgq3
+caddy/ghsa	GHSA-f278-mgc7-46j3
+caddy/ghsa	GHSA-jf74-f69g-hcj9
+caddy/ghsa	GHSA-mwj6-mfrc-8vvq
+caddy/ghsa	GHSA-q34h-28rj-5hjm
+caddy/ghsa	GHSA-r766-rf9f-588h
+caddy/ghsa	GHSA-vcm3-56cf-hwwg
+crs/atom	v3.3.10
+crs/atom	v4.25.1 (LTS)
+crs/atom	v4.25.2 (LTS)
+crs/atom	v4.25.3 (LTS)
+crs/atom	v4.27.0
+crs/atom	v4.28.0
+crs/atom	v4.29.0
+crs/atom	v4.30.0
+crs/atom	v4.31.0
+crs/atom	v4.32.0
+crs/ghsa	GHSA-2f4p-gfgj-6xh8
+crs/ghsa	GHSA-4j35-h5q6-mfc4
+crs/ghsa	GHSA-96g6-4x2c-2fhw
+crs/ghsa	GHSA-c45g-2f24-mj29
+crs/ghsa	GHSA-gcqw-prm8-pp9m
+crs/ghsa	GHSA-grgx-h7f3-45qr
+crs/ghsa	GHSA-pp34-c549-grgj
+crs/ghsa	GHSA-r5qm-vwh2-5phm
+crs/ghsa	GHSA-xf3w-pvhr-9rj8
+crs/ghsa	GHSA-xx7v-85hc-25x7
+httpd/atom	2.4.67
+httpd/atom	2.4.67-rc1-candidate
+httpd/atom	2.4.67-rc2-candidate
+httpd/atom	2.4.68
+httpd/atom	2.4.68-rc1-candidate
+httpd/atom	2.4.69
+httpd/atom	2.4.69-rc1-candidate
+httpd/atom	2.4.70
+httpd/atom	2.4.71
+httpd/atom	2.4.72
+httpd/cve	CVE-2006-20001
+httpd/cve	CVE-2008-0455
+httpd/cve	CVE-2012-0883
+httpd/cve	CVE-2012-2687
+httpd/cve	CVE-2012-3499
+httpd/cve	CVE-2012-3502
+httpd/cve	CVE-2012-4558
+httpd/cve	CVE-2013-1896
+httpd/cve	CVE-2013-2249
+httpd/cve	CVE-2013-4352
+httpd/cve	CVE-2013-5704
+httpd/cve	CVE-2013-6438
+httpd/cve	CVE-2014-0098
+httpd/cve	CVE-2014-0117
+httpd/cve	CVE-2014-0118
+httpd/cve	CVE-2014-0226
+httpd/cve	CVE-2014-0231
+httpd/cve	CVE-2014-3523
+httpd/cve	CVE-2014-3581
+httpd/cve	CVE-2014-3583
+httpd/cve	CVE-2014-8109
+httpd/cve	CVE-2015-0228
+httpd/cve	CVE-2015-0253
+httpd/cve	CVE-2015-3183
+httpd/cve	CVE-2015-3185
+httpd/cve	CVE-2016-0736
+httpd/cve	CVE-2016-1546
+httpd/cve	CVE-2016-2161
+httpd/cve	CVE-2016-4975
+httpd/cve	CVE-2016-4979
+httpd/cve	CVE-2016-5387
+httpd/cve	CVE-2016-8740
+httpd/cve	CVE-2016-8743
+httpd/cve	CVE-2017-15710
+httpd/cve	CVE-2017-15715
+httpd/cve	CVE-2017-3167
+httpd/cve	CVE-2017-3169
+httpd/cve	CVE-2017-7659
+httpd/cve	CVE-2017-7668
+httpd/cve	CVE-2017-7679
+httpd/cve	CVE-2017-9788
+httpd/cve	CVE-2017-9789
+httpd/cve	CVE-2017-9798
+httpd/cve	CVE-2018-11763
+httpd/cve	CVE-2018-1283
+httpd/cve	CVE-2018-1301
+httpd/cve	CVE-2018-1302
+httpd/cve	CVE-2018-1303
+httpd/cve	CVE-2018-1312
+httpd/cve	CVE-2018-1333
+httpd/cve	CVE-2018-17189
+httpd/cve	CVE-2018-17199
+httpd/cve	CVE-2018-8011
+httpd/cve	CVE-2019-0190
+httpd/cve	CVE-2019-0196
+httpd/cve	CVE-2019-0197
+httpd/cve	CVE-2019-0211
+httpd/cve	CVE-2019-0215
+httpd/cve	CVE-2019-0217
+httpd/cve	CVE-2019-0220
+httpd/cve	CVE-2019-10081
+httpd/cve	CVE-2019-10082
+httpd/cve	CVE-2019-10092
+httpd/cve	CVE-2019-10097
+httpd/cve	CVE-2019-10098
+httpd/cve	CVE-2019-17567
+httpd/cve	CVE-2019-9517
+httpd/cve	CVE-2020-11984
+httpd/cve	CVE-2020-11985
+httpd/cve	CVE-2020-11993
+httpd/cve	CVE-2020-13938
+httpd/cve	CVE-2020-13950
+httpd/cve	CVE-2020-1927
+httpd/cve	CVE-2020-1934
+httpd/cve	CVE-2020-35452
+httpd/cve	CVE-2020-9490
+httpd/cve	CVE-2021-26690
+httpd/cve	CVE-2021-26691
+httpd/cve	CVE-2021-30641
+httpd/cve	CVE-2021-31618
+httpd/cve	CVE-2021-33193
+httpd/cve	CVE-2021-34798
+httpd/cve	CVE-2021-36160
+httpd/cve	CVE-2021-39275
+httpd/cve	CVE-2021-40438
+httpd/cve	CVE-2021-41524
+httpd/cve	CVE-2021-41773
+httpd/cve	CVE-2021-42013
+httpd/cve	CVE-2021-44224
+httpd/cve	CVE-2021-44790
+httpd/cve	CVE-2022-22719
+httpd/cve	CVE-2022-22720
+httpd/cve	CVE-2022-22721
+httpd/cve	CVE-2022-23943
+httpd/cve	CVE-2022-26377
+httpd/cve	CVE-2022-28330
+httpd/cve	CVE-2022-28614
+httpd/cve	CVE-2022-28615
+httpd/cve	CVE-2022-29404
+httpd/cve	CVE-2022-30522
+httpd/cve	CVE-2022-30556
+httpd/cve	CVE-2022-31813
+httpd/cve	CVE-2022-36760
+httpd/cve	CVE-2022-37436
+httpd/cve	CVE-2023-25690
+httpd/cve	CVE-2023-27522
+httpd/cve	CVE-2023-31122
+httpd/cve	CVE-2023-38709
+httpd/cve	CVE-2023-43622
+httpd/cve	CVE-2023-44487
+httpd/cve	CVE-2023-45802
+httpd/cve	CVE-2024-24795
+httpd/cve	CVE-2024-27316
+httpd/cve	CVE-2024-36387
+httpd/cve	CVE-2024-38472
+httpd/cve	CVE-2024-38473
+httpd/cve	CVE-2024-38474
+httpd/cve	CVE-2024-38475
+httpd/cve	CVE-2024-38476
+httpd/cve	CVE-2024-38477
+httpd/cve	CVE-2024-39573
+httpd/cve	CVE-2024-39884
+httpd/cve	CVE-2024-40725
+httpd/cve	CVE-2024-40898
+httpd/cve	CVE-2024-42516
+httpd/cve	CVE-2024-43204
+httpd/cve	CVE-2024-43394
+httpd/cve	CVE-2024-47252
+httpd/cve	CVE-2025-23048
+httpd/cve	CVE-2025-49630
+httpd/cve	CVE-2025-49812
+httpd/cve	CVE-2025-53020
+httpd/cve	CVE-2025-54090
+httpd/cve	CVE-2025-55753
+httpd/cve	CVE-2025-58098
+httpd/cve	CVE-2025-59775
+httpd/cve	CVE-2025-65082
+httpd/cve	CVE-2025-66200
+httpd/cve	CVE-2026-106023
+httpd/cve	CVE-2026-106165
+httpd/cve	CVE-2026-109163
+httpd/cve	CVE-2026-119618
+httpd/cve	CVE-2026-121991
+httpd/cve	CVE-2026-128881
+httpd/cve	CVE-2026-130807
+httpd/cve	CVE-2026-130902
+httpd/cve	CVE-2026-135118
+httpd/cve	CVE-2026-136280
+httpd/cve	CVE-2026-137827
+httpd/cve	CVE-2026-137884
+httpd/cve	CVE-2026-138782
+httpd/cve	CVE-2026-138785
+httpd/cve	CVE-2026-140065
+httpd/cve	CVE-2026-141404
+httpd/cve	CVE-2026-23918
+httpd/cve	CVE-2026-24072
+httpd/cve	CVE-2026-28780
+httpd/cve	CVE-2026-29167
+httpd/cve	CVE-2026-29168
+httpd/cve	CVE-2026-29169
+httpd/cve	CVE-2026-29170
+httpd/cve	CVE-2026-33006
+httpd/cve	CVE-2026-33007
+httpd/cve	CVE-2026-33523
+httpd/cve	CVE-2026-33857
+httpd/cve	CVE-2026-34032
+httpd/cve	CVE-2026-34059
+httpd/cve	CVE-2026-34355
+httpd/cve	CVE-2026-34356
+httpd/cve	CVE-2026-42356
+httpd/cve	CVE-2026-42528
+httpd/cve	CVE-2026-42535
+httpd/cve	CVE-2026-42536
+httpd/cve	CVE-2026-43951
+httpd/cve	CVE-2026-44119
+httpd/cve	CVE-2026-44185
+httpd/cve	CVE-2026-44186
+httpd/cve	CVE-2026-44631
+httpd/cve	CVE-2026-46729
+httpd/cve	CVE-2026-47360
+httpd/cve	CVE-2026-48005
+httpd/cve	CVE-2026-48913
+httpd/cve	CVE-2026-49975
+httpd/cve	CVE-2026-56153
+httpd/cve	CVE-2026-56154
+httpd/cve	CVE-2026-56449
+httpd/cve	CVE-2026-57941
+httpd/cve	CVE-2026-58415
+httpd/cve	CVE-2026-58577
+httpd/cve	CVE-2026-59685
+httpd/cve	CVE-2026-59797
+httpd/cve	CVE-2026-63045
+httpd/cve	CVE-2026-63292
+httpd/cve	CVE-2026-63686
+httpd/cve	CVE-2026-63718
+httpd/cve	CVE-2026-73636
+httpd/cve	CVE-2026-73637
+httpd/cve	CVE-2026-79768
+httpd/cve	CVE-2026-93546
+hyper/ghsa	GHSA-5h46-h7hh-c6x9
+hyper/ghsa	GHSA-6hfq-h8hq-87mf
+hyper/ghsa	GHSA-f3pg-qwvg-p99c
+hyper/ghsa	GHSA-q83h-524g-xf6h
+libinjection/ghsa	GHSA-r97g-xfh2-h3jj
+lighttpd/atom	lighttpd-1.4.76
+lighttpd/atom	lighttpd-1.4.77
+lighttpd/atom	lighttpd-1.4.78
+lighttpd/atom	lighttpd-1.4.79
+lighttpd/atom	lighttpd-1.4.80
+lighttpd/atom	lighttpd-1.4.81
+lighttpd/atom	lighttpd-1.4.82
+lighttpd/atom	lighttpd-1.4.83
+lighttpd/atom	lighttpd-1.4.84
+lighttpd/atom	lighttpd-1.4.85
+nginx/atom	release-1.30.6
+nginx/atom	release-1.30.7
+nginx/atom	release-1.30.8
+nginx/atom	release-1.30.9
+nginx/atom	release-1.31.10
+nginx/atom	release-1.31.11
+nginx/atom	release-1.31.6
+nginx/atom	release-1.31.7
+nginx/atom	release-1.31.8
+nginx/atom	release-1.31.9
+nginx/cve	CVE-2009-2629
+nginx/cve	CVE-2009-3555
+nginx/cve	CVE-2009-3896
+nginx/cve	CVE-2009-3898
+nginx/cve	CVE-2009-4487
+nginx/cve	CVE-2010-2263
+nginx/cve	CVE-2010-2266
+nginx/cve	CVE-2011-4315
+nginx/cve	CVE-2011-4963
+nginx/cve	CVE-2012-1180
+nginx/cve	CVE-2012-2089
+nginx/cve	CVE-2013-2028
+nginx/cve	CVE-2013-2070
+nginx/cve	CVE-2013-4547
+nginx/cve	CVE-2014-0088
+nginx/cve	CVE-2014-0133
+nginx/cve	CVE-2014-3556
+nginx/cve	CVE-2014-3616
+nginx/cve	CVE-2016-0742
+nginx/cve	CVE-2016-0746
+nginx/cve	CVE-2016-0747
+nginx/cve	CVE-2016-4450
+nginx/cve	CVE-2017-7529
+nginx/cve	CVE-2018-16843
+nginx/cve	CVE-2018-16844
+nginx/cve	CVE-2018-16845
+nginx/cve	CVE-2019-9511
+nginx/cve	CVE-2019-9513
+nginx/cve	CVE-2019-9516
+nginx/cve	CVE-2021-23017
+nginx/cve	CVE-2022-41741
+nginx/cve	CVE-2022-41742
+nginx/cve	CVE-2024-24989
+nginx/cve	CVE-2024-24990
+nginx/cve	CVE-2024-31079
+nginx/cve	CVE-2024-32760
+nginx/cve	CVE-2024-34161
+nginx/cve	CVE-2024-35200
+nginx/cve	CVE-2024-7347
+nginx/cve	CVE-2025-23419
+nginx/cve	CVE-2025-53859
+nginx/cve	CVE-2026-113425
+nginx/cve	CVE-2026-118899
+nginx/cve	CVE-2026-120967
+nginx/cve	CVE-2026-120993
+nginx/cve	CVE-2026-121810
+nginx/cve	CVE-2026-123007
+nginx/cve	CVE-2026-123633
+nginx/cve	CVE-2026-123634
+nginx/cve	CVE-2026-123640
+nginx/cve	CVE-2026-125283
+nginx/cve	CVE-2026-132779
+nginx/cve	CVE-2026-137663
+nginx/cve	CVE-2026-141128
+nginx/cve	CVE-2026-141132
+nginx/cve	CVE-2026-141133
+nginx/cve	CVE-2026-141135
+nginx/cve	CVE-2026-141138
+nginx/cve	CVE-2026-15176
+nginx/cve	CVE-2026-1642
+nginx/cve	CVE-2026-27651
+nginx/cve	CVE-2026-27654
+nginx/cve	CVE-2026-27784
+nginx/cve	CVE-2026-28753
+nginx/cve	CVE-2026-28755
+nginx/cve	CVE-2026-32647
+nginx/cve	CVE-2026-40460
+nginx/cve	CVE-2026-40701
+nginx/cve	CVE-2026-42055
+nginx/cve	CVE-2026-42530
+nginx/cve	CVE-2026-42533
+nginx/cve	CVE-2026-42926
+nginx/cve	CVE-2026-42934
+nginx/cve	CVE-2026-42945
+nginx/cve	CVE-2026-42946
+nginx/cve	CVE-2026-48142
+nginx/cve	CVE-2026-56434
+nginx/cve	CVE-2026-60005
+nginx/cve	CVE-2026-90439
+nginx/cve	CVE-2026-9256
+nginx/cve	CVE-2026-93479
+nginx/cve	CVE-2026-95101
+nginx/cve	CVE-2026-97205
+nginx/cve	CVE-2026-97629
+quinn/ghsa	GHSA-2hv7-gw8g-gpq5
+quinn/ghsa	GHSA-3g6h-r5qx-f6hq
+quinn/ghsa	GHSA-465w-v9q3-7j98
+quinn/ghsa	GHSA-4w2j-m93h-cj5j
+quinn/ghsa	GHSA-53rm-773f-4q8c
+quinn/ghsa	GHSA-6pp4-4cxf-xf88
+quinn/ghsa	GHSA-hmxj-32vh-65vr
+quinn/ghsa	GHSA-ppcp-v39w-8jq2
+quinn/ghsa	GHSA-qfwj-vfxf-92j2
+quinn/ghsa	GHSA-wppq-2f6r-wfvm
+research/rss	Achieving the impossible: XSS in innerHTML without equals
+research/rss	Beware the false false-positive: how to distinguish HTTP pipelining from request smuggling
+research/rss	Blind trust: stealing credentials through CSP
+research/rss	Bypassing WAFs with the phantom $Version cookie
+research/rss	Bypassing character blocklists with unicode overflows
+research/rss	CRLF-Powered Desync Attacks: Beheading HTTP Streams
+research/rss	CSS:the bomb inside your inbox
+research/rss	Can AI do novel security research? Meet the HTTP Terminator
+research/rss	Concealing payloads in URL credentials
+research/rss	Cookie Chaos: How to bypass __Host and __Secure cookie prefixes
+research/rss	DOM Invader v3
+research/rss	Document My Pentest: you hack, the AI writes it up!
+research/rss	Drag and Pwnd: Leverage ASCII characters to exploit VS Code
+research/rss	HTTP/1.1 must die: the desync endgame
+research/rss	HTTP/3 in Burp Suite - it’s time to find a bigger wordlist
+research/rss	HyperText Mischief Language
+research/rss	Inline Style Exfiltration: leaking data with chained CSS conditionals
+research/rss	Introducing HTTP Anomaly Rank
+research/rss	Introducing the URL validation bypass cheat sheet
+research/rss	Making HTTP header injection critical with one prompt
+research/rss	New crazy payloads in the URL Validation Bypass Cheat Sheet
+research/rss	Pwned as intended: weaponizing documentation at scale
+research/rss	Racing past HTTPS-First
+research/rss	Repeater Strike: manual testing, amplified
+research/rss	SAML roulette: the hacker always wins
+research/rss	Scalable Vector Grief
+research/rss	Shadow Repeater:AI-enhanced manual testing
+research/rss	Smashing the token limit with overlapping fragments
+research/rss	Stealing HttpOnly cookies with the cookie sandwich technique
+research/rss	The Fragile Lock:&nbsp;Novel Bypasses For SAML Authentication
+research/rss	The bug bounty website that tried to hack me
+research/rss	The model isn't cooperating
+research/rss	Top 10 web hacking techniques of 2024
+research/rss	Top 10 web hacking techniques of 2024: nominations open
+research/rss	Top 10 web hacking techniques of 2025
+research/rss	Top 10 web hacking techniques of 2025: call for nominations
+research/rss	WebSocket Turbo Intruder: Unearthing the WebSocket Goldmine
+research/rss	What damage can you do with response header injection?
+research/rss	What's in a tag name? JavaScript, apparently
+research/rss	XSS golfing with AI
+rustls-webpki/ghsa	GHSA-82j2-j2ch-gfr8
+rustls-webpki/ghsa	GHSA-965h-392x-2mh5
+rustls-webpki/ghsa	GHSA-pwjx-qhcg-rvj4
+rustls-webpki/ghsa	GHSA-xgp8-3hg3-c2mh
+rustls/ghsa	GHSA-2mjx-qc3c-rqvc
+rustls/ghsa	GHSA-6g7w-8wpp-frhj
+rustls/ghsa	GHSA-c8m5-c952-6cm4
+rustls/ghsa	GHSA-h2v8-394m-p7vv
+rustls/ghsa	GHSA-vp88-798v-h67f
+rustls/ghsa	GHSA-w44r-93j7-qv28
+tokio/ghsa	GHSA-5wjr-9356-4wc8
+tokio/ghsa	GHSA-7rrj-xr53-82p7

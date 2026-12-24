@@ -1,0 +1,42 @@
+# Once a week, what no push would show (docs/security.md, "What is watched"): an advisory
+# published since the last push for a crate in Cargo.lock (cargo-deny, RustSec), and what is new
+# in the advisories and releases of the servers webfast is compared with and of the projects it
+# is built on (scripts/security-watch.sh against its ledger, scripts/security-watch.seen).
+#
+# A job that fails is the news: GitHub writes to whoever last changed this schedule. What to do
+# then is in docs/security.md. A schedule runs on the default branch alone, and GitHub turns it
+# off after 60 days without a commit there: "Run workflow" starts it by hand, on any branch.
+name: Watch
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
+  news:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: what is new since the ledger
+        run: |
+          status=0
+          scripts/security-watch.sh > news.txt || status=$?
+          cat news.txt
+          {
+            echo '```'
+            cat news.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

@@ -405,7 +405,8 @@ a file, which logrotate may move, or the server's log.
 
 ## Limits
 
-What keeps one client from holding the server:
+What keeps one client from holding the server. The kinds of attack these belong to, with what
+the server does not do about each, are in docs/security.md.
 
 | Threat                                                | Limit                                                                                                                                                             |
 | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |

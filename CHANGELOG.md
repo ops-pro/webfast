@@ -68,6 +68,13 @@
   - **Open files.** The soft limit (`RLIMIT_NOFILE`, 1024 under systemd) is raised to the hard
     one at startup, as Go's runtime does for Caddy, and a warning says when that is under what
     `WEB_MAX_CONNECTIONS` allows: past it `accept` failed for every client alike.
+- **A watch on what is found elsewhere**: `scripts/security-watch.sh` reads the advisories and
+  releases of nginx, Angie, Caddy, lighttpd and Apache httpd, the advisories of the libraries
+  the server is built on (rustls, aws-lc, hyper, h2, h3, quinn, tokio, zstd, mimalloc,
+  libinjection) and of the CRS, and PortSwigger's research, and prints what is not in its
+  ledger; a weekly job (`.github/workflows/watch.yml`) runs it, and cargo-deny's advisories
+  with it, so that an advisory published between two pushes is seen. What 2025 and 2026 brought
+  in those projects, and what each kind means here, is in docs/security.md.
 - **`protocols`, `ciphers` and `curves` in a site's `tls` block**, as Caddy reads them: the TLS
   versions (`tls1.2`, `tls1.3`), the TLS 1.2 suites and the key exchange groups a site's
   handshakes may use. The defaults stay as they were (TLS 1.2 and 1.3, every suite and group

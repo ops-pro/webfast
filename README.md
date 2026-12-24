@@ -179,6 +179,9 @@ HTTPS and HTTP/3 served directly, a hardened systemd service — each checked by
 - [Operations](docs/operations.md): the images (static, on `scratch`; the Caddy-compatible one),
   running behind a proxy or with TLS and HTTP/3, the host's settings, logs, limits, changed files,
   workers.
+- [Security](docs/security.md): the attacks a web server meets — floods and slow clients, each
+  version of HTTP, TLS, the proxy, the cache — with what the server does about each, what is
+  left open, and how the advisories of other servers and of the libraries are watched.
 - [Overview](docs/overview.md): how a connection and a request are handled, with diagrams, and
   where each cargo feature takes part.
 - [Extensions](docs/extensions.md): how the optional pieces plug in: hook traits composed at
