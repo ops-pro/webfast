@@ -780,15 +780,16 @@ fn connect_answer(state: &ServerState, version: Version, mut response: Response<
     response
 }
 
-/// The request with its body under the stall limit: a client that stops sending it for `stall`
-/// ends the body with an error, and the handler reading it (the proxy) answers 408
-/// (src/guard.rs `StalledBody`).
-pub fn stall_limited(request: Request<Body>, stall: Duration) -> Request<Body> {
+/// The request, whose head came now, with its body under the limits of `pace`: a client that
+/// stops sending it for the idle time, or sends it slower than the least rate, or not whole in
+/// the time it has, ends the body with an error, and the handler reading it (the proxy) answers
+/// 408 (src/guard.rs `StalledBody`).
+pub fn stall_limited(request: Request<Body>, pace: crate::config::Pace) -> Request<Body> {
     // A body already complete (none: most requests) never stalls: left as it is, nothing marked.
     if http_body::Body::is_end_stream(request.body()) {
         return request;
     }
-    request.map(|body| boxed(crate::guard::StalledBody::new(body, stall)))
+    request.map(|body| boxed(crate::guard::StalledBody::new(body, pace)))
 }
 
 /// What every response gets: `Date` from the shared clock (a proxied response keeps the upstream's,
@@ -1660,6 +1661,10 @@ async fn accept_loop(
                         request.extensions_mut().insert(place.clone());
                     }
                     async move {
+                        // The stream's task is a request's from here (src/guard.rs `StreamTasks`).
+                        if on_stream {
+                            crate::guard::handled_on_stream();
+                        }
                         // A body already complete (none: most requests) is replaced by the empty one,
                         // which takes no allocation — on HTTP/2 too: the stream's state stays with
                         // hyper's sender, not with the `Incoming` it hands over.
@@ -1668,7 +1673,7 @@ async fn accept_loop(
                         } else {
                             request.map(boxed)
                         };
-                        let request = stall_limited(request, limits.stall);
+                        let request = stall_limited(request, limits.body_pace());
                         let (response, log) = handle_with_log(conn, request).await;
                         let flight = asked.answered();
                         // 444 (the request filter): nothing goes out, the connection is cut.

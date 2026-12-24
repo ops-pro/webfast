@@ -41,7 +41,7 @@ test. Paths below are relative to the crate (`src/` of the core unless said othe
 | `src/server.rs`                                  | listeners, connections, runtimes; one request on any protocol                                       |
 | `src/h3.rs`, `src/h3limit.rs`                    | HTTP/3 over QUIC, and its frame size limit                                                          |
 | `src/tls.rs`                                     | rustls: certificates from PEM files, re-read on change; tickets, 0-RTT                              |
-| `src/guard.rs`                                   | connection limits and timeouts (idle, stall, grace); HTTP/2: a stream's stall, requests taken back  |
+| `src/guard.rs`                                   | connection limits (an address's share of a port, its new connections a second) and timeouts (idle, stall, grace; a body's and a response's least rate and whole time); HTTP/2: a stream's stall, requests taken back |
 | `src/sockets.rs`                                 | socket options                                                                                      |
 | `src/accesslog.rs`, `src/date.rs`, `src/body.rs` | access logs, the shared `Date`, the body type                                                       |
 | `tests/serve.rs`                                 | end to end, against real HTTP/1.1, HTTP/2 and HTTP/3 clients                                        |

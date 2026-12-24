@@ -284,9 +284,71 @@ async fn within<T, E: Into<BoxError>>(
     limits: &Limits,
     sending: impl Future<Output = Result<T, E>>,
 ) -> Result<T, BoxError> {
-    match tokio::time::timeout(limits.stall, sending).await {
+    match tokio::time::timeout(limits.write_stall(), sending).await {
         Ok(result) => result.map_err(Into::into),
-        Err(_) => Err("the client stopped reading the response".into()),
+        Err(_) => Err(UNREAD.into()),
+    }
+}
+
+const UNREAD: &str = "the client stopped reading the response";
+const LATE: &str = "the response was not written in its time";
+
+/// A response's sends under its limits (`Limits::write_pace`): each within the idle time; with a
+/// least rate, all of them together within the idle time and the time the body's bytes gone take
+/// at that rate; with `write`, none past that long after the request's head. What a send takes is
+/// the time the stream takes its bytes, which is its client's to give.
+struct Sending {
+    pace: crate::config::Pace,
+    /// With a least rate: how long the sends took together, and the bytes of the body gone.
+    waited: Duration,
+    sent: u64,
+    /// With `write`: when the response is to have gone whole.
+    due: Option<tokio::time::Instant>,
+}
+
+impl Sending {
+    /// For a request whose head came now.
+    fn new(limits: &Limits) -> Sending {
+        let pace = limits.write_pace();
+        Sending {
+            pace,
+            waited: Duration::ZERO,
+            sent: 0,
+            due: pace.whole.map(|whole| tokio::time::Instant::now() + whole),
+        }
+    }
+
+    /// One send, of `bytes` of the body.
+    async fn within<T, E: Into<BoxError>>(
+        &mut self,
+        bytes: usize,
+        sending: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, BoxError> {
+        let mut wait = self.pace.idle;
+        if let Some(allowed) = self.pace.allowed(self.sent) {
+            wait = wait.min(allowed.saturating_sub(self.waited));
+        }
+        let started = tokio::time::Instant::now();
+        let until = started + wait;
+        match tokio::time::timeout_at(self.due.map_or(until, |due| due.min(until)), sending).await {
+            Ok(result) => {
+                if self.pace.rate > 0 {
+                    self.waited += started.elapsed();
+                    self.sent += bytes as u64;
+                }
+                result.map_err(Into::into)
+            }
+            Err(_) if self.due.is_some_and(|due| tokio::time::Instant::now() >= due) => Err(LATE.into()),
+            Err(_) => Err(UNREAD.into()),
+        }
+    }
+
+    /// Resolves when the response's whole time has passed; never without `write`.
+    async fn late(due: Option<tokio::time::Instant>) {
+        match due {
+            Some(due) => tokio::time::sleep_until(due).await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -301,6 +363,7 @@ async fn request(
     tunnels: Option<Arc<(Place, quinn::Connection)>>,
 ) -> Result<(), BoxError> {
     let (request, stream) = tokio::time::timeout(limits.read_header, resolver.resolve_request()).await??;
+    let mut sending = Sending::new(&limits);
     let (mut send, recv) = stream.split();
     if early && !safe_early(request.method()) {
         let mut response = Response::new(());
@@ -349,7 +412,11 @@ async fn request(
             None => return refuse(send, &limits).await,
         },
     };
-    let request = crate::server::stall_limited(Request::from_parts(parts, body), limits.stall);
+    let request = crate::server::stall_limited(Request::from_parts(parts, body), limits.body_pace());
+    // `write`: the handler has until then too, as on the TCP protocols; what it had begun (a
+    // request to an upstream) is dropped with it, and the stream is reset.
+    let late = Sending::late(sending.due);
+    let mut late = std::pin::pin!(late);
     let (response, log) = if hints {
         // Early Hints (`respond 103`) go out as they come, while the final response is worked out.
         let (hints, mut hinted) = tokio::sync::mpsc::channel(4);
@@ -366,17 +433,28 @@ async fn request(
         let response = loop {
             tokio::select! {
                 biased;
-                Some(headers) = hinted.recv() => within(&limits, send.send_response(early(headers))).await?,
+                Some(headers) = hinted.recv() => sending.within(0, send.send_response(early(headers))).await?,
                 response = &mut handling => break response,
+                () = &mut late => {
+                    send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    return Err(LATE.into());
+                }
             }
         };
         // Hints given in the same step as the answer still go first.
         while let Ok(headers) = hinted.try_recv() {
-            within(&limits, send.send_response(early(headers))).await?;
+            sending.within(0, send.send_response(early(headers))).await?;
         }
         response
     } else {
-        handle_with_log(conn, request).await
+        tokio::select! {
+            biased;
+            response = handle_with_log(conn, request) => response,
+            () = &mut late => {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err(LATE.into());
+            }
+        }
     };
     // The log line is written when the body has been sent (or given up): with the body here, as
     // the TCP protocols carry it in theirs.
@@ -392,20 +470,23 @@ async fn request(
     // out as it is, and what the client sends on is not read.
     let switched = upgrade.filter(|(taken, ..)| head_parts.status == StatusCode::OK && !taken.is_closed());
     let result = async {
-        within(&limits, send.send_response(Response::from_parts(head_parts, ()))).await?;
+        sending
+            .within(0, send.send_response(Response::from_parts(head_parts, ())))
+            .await?;
         if let Some((taken, recv, tunnels)) = switched {
             // The handshake's line is written now, as when its (empty) body has gone.
             drop(body);
             let (ours, theirs) = tokio::io::duplex(TUNNEL_BUFFER);
             return match taken.send(theirs) {
+                // A tunnel from here on, under none of a response's limits.
                 Ok(()) => tunnel(&mut send, recv, ours, &tunnels.1).await,
-                Err(_) => within(&limits, send.finish()).await,
+                Err(_) => sending.within(0, send.finish()).await,
             };
         }
         if !head {
-            send_body(&mut send, &mut body, &limits).await?;
+            send_body(&mut send, &mut body, &mut sending).await?;
         }
-        within(&limits, send.finish()).await
+        sending.within(0, send.finish()).await
     }
     .await;
     if result.is_err() {
@@ -553,9 +634,21 @@ fn keep_alive(quic: &quinn::Connection) {
 async fn send_body(
     send: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     body: &mut Tracked,
-    limits: &Limits,
+    sending: &mut Sending,
 ) -> Result<(), BoxError> {
-    while let Some(frame) = body.frame().await {
+    let late = Sending::late(sending.due);
+    let mut late = std::pin::pin!(late);
+    loop {
+        // The wait for the response's next frame is the upstream's time, not the client's: under
+        // `write` alone.
+        let frame = tokio::select! {
+            biased;
+            frame = body.frame() => frame,
+            () = &mut late => return Err(LATE.into()),
+        };
+        let Some(frame) = frame else {
+            break;
+        };
         match frame?.into_data() {
             Ok(mut data) => {
                 // A piece at a time, each under the stall limit: a file served from memory is
@@ -563,12 +656,12 @@ async fn send_body(
                 // not for one that takes the megabytes slowly.
                 while !data.is_empty() {
                     let piece = data.split_to(data.len().min(PIECE));
-                    within(limits, send.send_data(piece)).await?;
+                    sending.within(piece.len(), send.send_data(piece)).await?;
                 }
             }
             Err(frame) => {
                 if let Ok(trailers) = frame.into_trailers() {
-                    within(limits, send.send_trailers(trailers)).await?;
+                    sending.within(0, send.send_trailers(trailers)).await?;
                 }
             }
         }

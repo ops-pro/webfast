@@ -33,6 +33,41 @@
     it began, so the count stayed at zero and a flood of first packets from forged addresses
     was answered with a handshake each. Counted until the client completes it now; and a
     handshake has 10 s, as over TCP (it had the idle time, 30 s).
+- **The five heaviest things that review left open**, each as the servers beside this one have
+  it (docs/security.md, What is open):
+  - **`cache` under `handle_path`: two directives, one key.** The key was the path as the
+    directive saw it, so with `handle_path /a/*` and `handle_path /b/*`, each with its `cache`
+    and its `reverse_proxy`, `/a/x` and `/b/x` were both `/x`: one application's answer was
+    given for the other's. The key holds the path and query the client asked for beside them.
+  - **A request with a cookie, an answer that says nothing of caching.** Kept for `ttl`, and
+    given to everybody: a session's page from an application that sets no Cache-Control. Such an
+    answer — no `s-maxage`, `max-age` or `Expires` of its own — is not kept now when its request
+    carried a `Cookie`; one that names its lifetime is, as before, and so is one asked for
+    without a cookie. What the others do: Varnish's built-in rules pass every request with a
+    cookie by; nginx keeps nothing that names no lifetime unless `proxy_cache_valid` gives it
+    one; Souin (Caddy's plugin) does not look at a request's cookies.
+  - **`ignore_headers` and `key { headers }` for the cache.** `ignore_headers <field>...` is
+    nginx's `proxy_ignore_headers`, the configuration's word against the application's:
+    `Set-Cookie` (kept all the same, and stored without the cookie), `Cache-Control`, `Expires`,
+    `Vary`, and `Cookie` of the request (the rule above is off). `key { headers <field>... }`
+    is the plugin's: the values of those request fields are part of the key, so `headers Cookie`
+    keeps an answer for each cookie and gives it to that cookie alone (docs/configuration.md,
+    Proxy cache).
+  - **A port that 64 addresses could fill.** Each may hold 256 connections of the port's
+    16 384. Past half of the port an address may now hold less: its limit scaled by what is left
+    of the other half, 4 at least. Those that hold the most are refused first; the same 64 stop
+    at two thirds, and the last place takes 4096 addresses. `WEB_MAX_NEW_CONNECTIONS_PER_IP`
+    (off unless set) is new: the connections an address may make in one second, refused before
+    the TLS handshake.
+  - **`timeouts { read_body, read_body_idle, write, write_idle }`**, Caddy's: the time a
+    request body, and a response, has whole, and with a second value (`write_idle 30s 1KiB`)
+    the least rate each must keep. Until now only standing still for 30 s ended either, so a
+    byte every 29 s held a connection and a request at the upstream for as long as its client
+    liked. None has a default, as in Caddy: uploads, downloads and event streams go on as they
+    did (docs/configuration.md, Timeouts).
+  - **Open files.** The soft limit (`RLIMIT_NOFILE`, 1024 under systemd) is raised to the hard
+    one at startup, as Go's runtime does for Caddy, and a warning says when that is under what
+    `WEB_MAX_CONNECTIONS` allows: past it `accept` failed for every client alike.
 - **`protocols`, `ciphers` and `curves` in a site's `tls` block**, as Caddy reads them: the TLS
   versions (`tls1.2`, `tls1.3`), the TLS 1.2 suites and the key exchange groups a site's
   handshakes may use. The defaults stay as they were (TLS 1.2 and 1.3, every suite and group
@@ -47,6 +82,22 @@
 
 Worth knowing:
 
+- The cache keeps less by default: the answer to a request with a `Cookie` is kept only when
+  the answer names its lifetime (`max-age`, `s-maxage`, `Expires`, or a `default_cache_control`
+  with a `max-age` in the configuration). A site whose pages are the same for all and whose visitors all carry
+  a cookie (analytics, consent) will see `Cache-Status: …; fwd=uri-miss` where it saw hits:
+  `ignore_headers Cookie` on that `cache` is the old behaviour, a `max-age` from the
+  application the better one.
+- What a `cache` under `handle_path`, or after a `rewrite`, had stored is asked for under a new
+  key: fetched once more, and the old entries age out. A `rewrite` before `cache` that made many
+  addresses one entry (a query string dropped) no longer does: each address asked for is kept
+  by itself.
+- With more than half of a port's connections open, one address is refused sooner than at its
+  `WEB_MAX_CONNECTIONS_PER_IP`. Clients that all come from one address which is not a
+  `trusted_proxies` one (a balancer that passes TCP through) should have that limit at 0, or at
+  half the port's and more: then nothing is scaled.
+- The process's soft limit of open files is its hard one once the server runs; a `ulimit -n`
+  meant to hold it down has to set the hard value.
 - A field a request's `Connection` names is gone before the routes: a matcher, a check or a
   log that read it there (`Connection: close, Authorization` and a `header Authorization *`
   matcher) no longer finds it. The upstream never got it.
@@ -56,6 +107,10 @@ Worth knowing:
 - An HTTP/3 request with `Connection`, `Transfer-Encoding`, `Upgrade` or `Keep-Alive`, or with
   a Content-Length that is not one number, gets 400. No browser sends one.
 - A `tls` block with `protocols`, `ciphers` or `curves` was an error at start, and now loads.
+- For code written against `webfast-core`: `config::Limits` has `max_new_per_ip`, `write_idle`,
+  `read_body_idle`, `write_rate`, `read_body_rate`, `read_body` and `write`; `cache::Settings`
+  has `ignore` and `key_headers`; `server::stall_limited` and `guard::StalledBody::new` take a
+  `config::Pace`; `guard::Full` has `Rate`.
 - For code written against `webfast-core`: `config::Site` has `tls_params`;
   `tls::server_config` takes a site's `tls::Params`; `client_auth::Base` has `params`, and
   `client_auth::Policies::build` takes each site's.

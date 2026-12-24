@@ -2,7 +2,11 @@
 //!
 //! - **Admission**: open connections are limited overall and per client address (an IPv6 /64
 //!   counts as one address); trusted proxies are not limited per address, as many clients come
-//!   through them. A connection over a limit is closed at once.
+//!   through them. A connection over a limit is closed at once. Past half of the port's places an
+//!   address may hold less, its limit scaled by what is left of the other half (`share`): the
+//!   addresses that hold the most are refused first, and one that holds little finds a place for
+//!   as long as there is one. WEB_MAX_NEW_CONNECTIONS_PER_IP, when set, is how many connections
+//!   an address may make in one second.
 //! - **Activity**: a connection that has no request in progress — none yet within `read_header`,
 //!   or none for `idle` since the last one (HTTP/1.1: the next request's head within `read_header`
 //!   of the last response, as hyper's own header timeout did, but with one timer per connection
@@ -23,6 +27,12 @@
 //! - **Stalled request body** (`StalledBody`): a request body the client stops sending for `stall`
 //!   (a slow POST to a proxied path would otherwise hold this connection and an upstream one for
 //!   as long as the client likes) fails, and the proxy answers 408.
+//! - **The least rate, and the whole** (Caddy's `timeouts`): with a least rate (the second value
+//!   of `read_body_idle` and `write_idle`) a request body, or a response, is no longer saved by
+//!   each byte that moves: it has the idle time and the time that what has gone takes at that
+//!   rate, counted from its start. `read_body` and `write` are the time a request body, and a
+//!   response, has whole, from the request's head. A response is cut as one that stalls is: its
+//!   connection on HTTP/1.1, its stream on HTTP/2 and HTTP/3. Tunnels are neither.
 //!
 //! The connection's own future checks this after each time it runs, so the timer always follows
 //! the latest state; the end of its last request in progress wakes it (`Activity::quiet`), as its
@@ -30,7 +40,7 @@
 
 use crate::accesslog::Logged;
 use crate::body::{Body, BoxError};
-use crate::config::Limits;
+use crate::config::{Limits, Pace};
 use bytes::Bytes;
 use http::Version;
 use http_body::{Frame, SizeHint};
@@ -52,44 +62,92 @@ use tokio::sync::{Notify, watch};
 pub struct Admission {
     max: usize,
     max_per_ip: usize,
+    /// New connections an address may make in one second; 0: no limit.
+    max_new_per_ip: usize,
     open: AtomicUsize,
     /// The counts per address, in shards by the address's hash: every accept and close on every
     /// core takes one of these locks, so they are many, each on its own cache line.
     per_ip: Box<[Shard]>,
     /// Signalled when the last connection closes (for shutdown).
     closed: Notify,
+    /// The seconds of the rate of new connections count from here.
+    since: Instant,
 }
 
 const SHARDS: usize = 64;
 
+/// The least an address may hold while the port has a place left, however full it is: a browser's
+/// few connections.
+const LEAST_SHARE: usize = 4;
+
 #[repr(align(64))]
-struct Shard(Mutex<FxHashMap<IpAddr, usize>>);
+struct Shard(Mutex<PerIp>);
+
+/// A shard's addresses.
+#[derive(Default)]
+struct PerIp {
+    counts: FxHashMap<IpAddr, Counted>,
+    /// With a rate of new connections, an address stays for the second it was last counted in,
+    /// though nothing of it is open; those left behind are dropped once the shard holds this
+    /// many (twice what the last such pass left).
+    sweep_at: usize,
+}
+
+/// What an address has: its open connections, and the new ones of the second it last made one in.
+#[derive(Default)]
+struct Counted {
+    open: usize,
+    second: u64,
+    new: usize,
+}
 
 impl Admission {
     pub fn new(limits: &Limits) -> Arc<Admission> {
         Arc::new(Admission {
             max: limits.max_connections,
             max_per_ip: limits.max_per_ip,
+            max_new_per_ip: limits.max_new_per_ip,
             open: AtomicUsize::new(0),
-            per_ip: (0..SHARDS).map(|_| Shard(Mutex::new(FxHashMap::default()))).collect(),
+            per_ip: (0..SHARDS).map(|_| Shard(Mutex::new(PerIp::default()))).collect(),
             closed: Notify::new(),
+            since: Instant::now(),
         })
     }
 
-    fn shard(&self, address: IpAddr) -> &Mutex<FxHashMap<IpAddr, usize>> {
+    fn shard(&self, address: IpAddr) -> &Mutex<PerIp> {
         let hash = BuildHasherDefault::<rustc_hash::FxHasher>::default().hash_one(address);
         &self.per_ip[(hash as usize) % SHARDS].0
     }
 
     /// A place for a connection from `ip`, or `None` when a limit is reached.
     pub fn admit(self: &Arc<Self>, ip: IpAddr, trusted: bool) -> Option<Permit> {
-        let address = (self.max_per_ip > 0 && !trusted).then(|| address_key(ip));
-        self.take(address).ok()
+        let counted = (self.max_per_ip > 0 || self.max_new_per_ip > 0) && !trusted;
+        self.take(counted.then(|| address_key(ip)), true).ok()
+    }
+
+    /// How many connections one address may hold with `open` open on the port: its limit, and
+    /// past half of the port's places that limit scaled by what is left of the other half (at
+    /// least `LEAST_SHARE`). A port's places are all the addresses' together, and with every
+    /// address free to take its whole limit a few of them take the port: at the defaults, 64
+    /// addresses with 256 connections each. Scaled, the more an address holds the sooner it is
+    /// refused, while one that holds little is let in for as long as a place is left: those 64
+    /// stop at two thirds of the port, nine places of ten take 288 addresses where 58 did, and
+    /// the last place 4096 of them. A limit that is half of the port's or more is left as it
+    /// is: the configuration gave one address that much.
+    fn share(&self, open: usize) -> usize {
+        let half = self.max / 2;
+        let free = self.max.saturating_sub(open);
+        if self.max_per_ip == 0 || self.max_per_ip >= half || free >= half {
+            return self.max_per_ip;
+        }
+        let scaled = (self.max_per_ip as u128 * free as u128 / half as u128) as usize;
+        scaled.max(LEAST_SHARE).min(self.max_per_ip)
     }
 
     /// A place counted for `address` (its key; `None`: not counted per address), or which limit
-    /// is reached.
-    fn take(self: &Arc<Self>, address: Option<IpAddr>) -> Result<Permit, Full> {
+    /// is reached. `new`: a connection, counted in its address's rate of them; not a tunnel on a
+    /// stream of one.
+    fn take(self: &Arc<Self>, address: Option<IpAddr>, new: bool) -> Result<Permit, Full> {
         // Relaxed: the count orders nothing else; `all_closed` reads it with Acquire after the
         // Release of the close that may have made it zero.
         let open = self.open.fetch_add(1, Ordering::Relaxed) + 1;
@@ -101,12 +159,28 @@ impl Admission {
             return Err(Full::Server);
         }
         if let Some(address) = address {
+            // The place asked for is still free to the reckoning.
+            let share = self.share(open - 1);
+            let second = self.since.elapsed().as_secs();
             let mut per_ip = self.shard(address).lock().unwrap_or_else(PoisonError::into_inner);
-            let count = per_ip.entry(address).or_insert(0);
-            if *count >= self.max_per_ip {
+            if self.max_new_per_ip > 0 && !per_ip.counts.contains_key(&address) {
+                per_ip.sweep(second);
+            }
+            let counted = per_ip.counts.entry(address).or_default();
+            if share > 0 && counted.open >= share {
                 return Err(Full::Address);
             }
-            *count += 1;
+            if new && self.max_new_per_ip > 0 {
+                if counted.second != second {
+                    counted.second = second;
+                    counted.new = 0;
+                }
+                if counted.new >= self.max_new_per_ip {
+                    return Err(Full::Rate);
+                }
+                counted.new += 1;
+            }
+            counted.open += 1;
             permit.address = Some(address);
         }
         Ok(permit)
@@ -149,13 +223,28 @@ pub fn address_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+impl PerIp {
+    /// Drops the addresses with nothing open that were last counted before `second`, once there
+    /// are enough of them to be worth the pass.
+    fn sweep(&mut self, second: u64) {
+        if self.counts.len() < self.sweep_at.max(64) {
+            return;
+        }
+        self.counts
+            .retain(|_, counted| counted.open > 0 || counted.second == second);
+        self.sweep_at = self.counts.len() * 2;
+    }
+}
+
 /// Which limit left no place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Full {
     /// The server's open connections (WEB_MAX_CONNECTIONS).
     Server,
-    /// The client address's (WEB_MAX_CONNECTIONS_PER_IP).
+    /// The client address's (WEB_MAX_CONNECTIONS_PER_IP, or its share of what is left).
     Address,
+    /// The client address's new connections of this second (WEB_MAX_NEW_CONNECTIONS_PER_IP).
+    Rate,
 }
 
 /// A connection's place; given back when dropped.
@@ -198,7 +287,7 @@ impl Place {
     /// WEB_RELOAD=drain) waits for it.
     pub fn tunnel(&self, version: Version) -> Result<Tunneling, Full> {
         let held = &self.0._permit;
-        let permit = held.admission.take(held.address)?;
+        let permit = held.admission.take(held.address, false)?;
         let activity = &self.0.activity;
         activity.tunnels.fetch_add(1, Ordering::AcqRel);
         Ok(Tunneling(activity.begin(version), permit))
@@ -219,15 +308,15 @@ impl Place {
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(address) = self.address {
-            let mut per_ip = self
-                .admission
-                .shard(address)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(count) = per_ip.get_mut(&address) {
-                *count -= 1;
-                if *count == 0 {
-                    per_ip.remove(&address);
+            let admission = &self.admission;
+            let mut per_ip = admission.shard(address).lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(counted) = per_ip.counts.get_mut(&address) {
+                counted.open -= 1;
+                // With a rate of new connections the address stays for the second it was counted
+                // in, or closing would be a way to start that second again (`PerIp::sweep`).
+                let counting = admission.max_new_per_ip > 0 && counted.second == admission.since.elapsed().as_secs();
+                if counted.open == 0 && !counting {
+                    per_ip.counts.remove(&address);
                 }
             }
         }
@@ -303,6 +392,11 @@ pub struct Activity {
     /// Milliseconds after `started`, plus one, since when a write has been waiting for the socket;
     /// 0 when none is.
     blocked: AtomicU64,
+    /// The bytes the socket took, and the milliseconds its writes waited for it, since the last
+    /// request began: on HTTP/1.x, where a connection has one response at a time, that
+    /// response's own (`next`: the least rate).
+    written: AtomicU64,
+    waited: AtomicU64,
     /// Signalled when the last request in progress ends (for drivers that wait in `select!`).
     quiet: Notify,
     /// The connection is to end with nothing more written (a 444 of the request filter): every
@@ -351,6 +445,8 @@ impl Activity {
             h1: AtomicBool::new(false),
             last: AtomicU64::new(0),
             blocked: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
             quiet: Notify::new(),
             cut: AtomicBool::new(false),
             ended: AtomicU32::new(0),
@@ -388,6 +484,8 @@ impl Activity {
         }
         let now = self.now_ms();
         self.last.store(now, Ordering::Release);
+        self.written.store(0, Ordering::Relaxed);
+        self.waited.store(0, Ordering::Relaxed);
         (InFlight(self.clone()), now)
     }
 
@@ -424,8 +522,19 @@ impl Activity {
             .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    fn write_moved(&self) {
-        self.blocked.store(0, Ordering::Release);
+    /// The socket took `bytes` (none: a flush that went through). Written by the connection's
+    /// own task alone, as `write_waits` is.
+    fn write_moved(&self, bytes: usize) {
+        if bytes > 0 {
+            let written = self.written.load(Ordering::Relaxed);
+            self.written.store(written + bytes as u64, Ordering::Relaxed);
+        }
+        let since = self.blocked.load(Ordering::Acquire);
+        if since != 0 {
+            self.blocked.store(0, Ordering::Release);
+            let waited = self.waited.load(Ordering::Relaxed) + self.now_ms().saturating_sub(since - 1);
+            self.waited.store(waited, Ordering::Relaxed);
+        }
     }
 
     /// Resolves after the last request in progress ends.
@@ -452,14 +561,30 @@ impl Activity {
     /// When the connection is next due for something, and what; `None` with requests in progress
     /// and writes moving (the end of the last request wakes the driver: `quiet_notified`).
     pub fn next(&self, limits: &Limits) -> Option<(Instant, Due)> {
+        let active = self.active.load(Ordering::Acquire);
+        // HTTP/1.x: the response in progress is the connection's only one, so the socket's bytes
+        // and waits are its own, and its end is the connection's to bring. The responses of
+        // HTTP/2 and HTTP/3 are measured each on its stream (`StreamTasks`, src/h3.rs).
+        let own = active > 0 && self.h1.load(Ordering::Relaxed);
+        let mut cut = None;
         let blocked = self.blocked.load(Ordering::Acquire);
         if blocked != 0 {
-            return Some((
-                self.started + Duration::from_millis(blocked - 1) + limits.stall,
-                Due::Cut,
-            ));
+            let mut wait = limits.write_stall();
+            if own && let Some(allowed) = limits.write_pace().allowed(self.written.load(Ordering::Relaxed)) {
+                let waited = Duration::from_millis(self.waited.load(Ordering::Relaxed));
+                wait = wait.min(allowed.saturating_sub(waited));
+            }
+            cut = Some(self.started + Duration::from_millis(blocked - 1) + wait);
         }
-        if self.active.load(Ordering::Acquire) == 0 {
+        // `write`: the response whole within that of its request's head.
+        if own && let Some(whole) = limits.write {
+            let due = self.started + Duration::from_millis(self.last.load(Ordering::Acquire)) + whole;
+            cut = Some(cut.map_or(due, |cut: Instant| cut.min(due)));
+        }
+        if let Some(cut) = cut {
+            return Some((cut, Due::Cut));
+        }
+        if active == 0 {
             if !self.seen_request.load(Ordering::Acquire) {
                 return Some((self.started + limits.read_header, Due::Close));
             }
@@ -597,6 +722,16 @@ thread_local! {
     static LAST_POLL: Cell<BodyPoll> = const { Cell::new(BodyPoll::Nothing) };
     /// From the same body to the same reader, once a response: where it notes its bytes going out.
     static NOTED: Cell<Option<Arc<Taken>>> = const { Cell::new(None) };
+    /// A request's handler ran in the task that is running (`handled_on_stream`).
+    static HANDLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Says that a request's handler runs in the task that is running: called as the handler of a
+/// request on an HTTP/2 stream begins (src/server.rs). `StreamTasks` runs other tasks of hyper's
+/// too — a tunnel's writes are one, for as long as the tunnel lives — and the time a response
+/// has whole (`write`) is for a request's alone.
+pub fn handled_on_stream() {
+    HANDLED.set(true);
 }
 
 /// When bytes of a response last went out to its client. Written where the connection writes
@@ -605,6 +740,8 @@ struct Taken {
     since: tokio::time::Instant,
     /// Milliseconds after `since`, plus one; 0: none yet.
     last: AtomicU64,
+    /// How many have gone out.
+    bytes: AtomicU64,
 }
 
 impl Taken {
@@ -612,12 +749,20 @@ impl Taken {
         Taken {
             since: tokio::time::Instant::now(),
             last: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
         }
     }
 
-    fn now(&self) {
+    /// `count` bytes go out now. The connection's task alone writes here.
+    fn now(&self, count: usize) {
         self.last
             .store(self.since.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        self.bytes.store(bytes + count as u64, Ordering::Relaxed);
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
     }
 
     fn last(&self) -> Option<tokio::time::Instant> {
@@ -653,14 +798,14 @@ impl bytes::Buf for Sent {
     fn advance(&mut self, count: usize) {
         bytes::Buf::advance(&mut self.bytes, count);
         if let Some(taken) = &self.taken {
-            taken.now();
+            taken.now(count);
         }
     }
 
     // `Bytes`' own: a part of the same buffer, nothing copied.
     fn copy_to_bytes(&mut self, len: usize) -> Bytes {
         if let Some(taken) = &self.taken {
-            taken.now();
+            taken.now(len);
         }
         self.bytes.copy_to_bytes(len)
     }
@@ -754,14 +899,24 @@ enum BodyPoll {
 /// the stream open for a byte of it. The task has ended then, and what is not sent waits in h2
 /// for as long as the connection lives (`idle` and `grace`, with nothing else in progress); a
 /// response in one frame, as a file from memory is, holds nothing of its own there.
+///
+/// With a least rate (`write_idle <duration> <min_rate>`) the waits with a frame in hand are
+/// added up, and the task is dropped when they come to more than the idle time and the time the
+/// response's bytes gone out take at that rate. With `write` it is dropped that long after it
+/// began, which is its request's head: whatever the response is waiting for. A tunnel is under
+/// neither: its request's task ends with the response's head, and the task hyper then runs here
+/// for the tunnel's writes is no request's (`handled_on_stream`) and gives no frame of a
+/// response.
 #[derive(Clone)]
 pub struct StreamTasks {
-    stall: Duration,
+    pace: Pace,
 }
 
 impl StreamTasks {
     pub fn new(limits: &Limits) -> StreamTasks {
-        StreamTasks { stall: limits.stall }
+        StreamTasks {
+            pace: limits.write_pace(),
+        }
     }
 }
 
@@ -770,11 +925,11 @@ where
     T: Future + Send + 'static,
 {
     fn execute(&self, task: T) {
-        let stall = self.stall;
+        let pace = self.pace;
         tokio::spawn(async move {
             let mut task = std::pin::pin!(task);
-            let mut unsent = Unsent::default();
-            std::future::poll_fn(|cx| unsent.poll(task.as_mut(), stall, cx)).await;
+            let mut unsent = Unsent::new(&pace);
+            std::future::poll_fn(|cx| unsent.poll(task.as_mut(), &pace, cx)).await;
         });
     }
 }
@@ -790,40 +945,81 @@ struct Unsent {
     /// when it fires before the wait under way is `stall` long. A download that moves costs a
     /// look at the clock each time its task runs, and no timer.
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// With a least rate: how long the waits before the one under way were, together.
+    waited: Duration,
+    /// With `write`: when a response is to have gone whole, and the timer that runs out then,
+    /// made once the task is known to be a request's.
+    due: Option<tokio::time::Instant>,
+    whole: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Unsent {
+    /// For a task that begins now.
+    fn new(pace: &Pace) -> Unsent {
+        Unsent {
+            due: pace.whole.map(|whole| tokio::time::Instant::now() + whole),
+            ..Unsent::default()
+        }
+    }
+
     /// Runs `task` once. Ready when it has ended, and when it is to be dropped: it has waited
-    /// `stall` for its client.
-    fn poll<T: Future>(&mut self, task: Pin<&mut T>, stall: Duration, cx: &mut Context<'_>) -> Poll<()> {
+    /// for its client longer than `pace` gives it, or the response has had its whole time.
+    fn poll<T: Future>(&mut self, task: Pin<&mut T>, pace: &Pace, cx: &mut Context<'_>) -> Poll<()> {
         LAST_POLL.set(BodyPoll::Nothing);
+        HANDLED.set(false);
         let ended = task.poll(cx).is_ready();
         // Taken whatever came of the run: nothing of one stream's is left on the thread for the
         // task of another.
         if let Some(taken) = NOTED.take() {
             self.taken = Some(taken);
         }
+        let handled = HANDLED.take();
         if ended {
             return Poll::Ready(());
         }
-        match LAST_POLL.get() {
-            BodyPoll::Gave => self.since = Some(tokio::time::Instant::now()),
-            BodyPoll::Waits => self.since = None,
-            // Woken for something else (the stream has no room yet, the timer): as it was.
-            BodyPoll::Nothing => {}
+        if handled
+            && self.whole.is_none()
+            && let Some(due) = self.due
+        {
+            self.whole = Some(Box::pin(tokio::time::sleep_until(due)));
         }
+        if let Some(whole) = &mut self.whole
+            && whole.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(());
+        }
+        // The body was polled again: the wait with the last frame in hand, if there was one, is
+        // over, and counts with those before it.
+        let polled = LAST_POLL.get();
+        if !matches!(polled, BodyPoll::Nothing) {
+            let gave = matches!(polled, BodyPoll::Gave);
+            let now = (gave || (pace.rate > 0 && self.since.is_some())).then(tokio::time::Instant::now);
+            if pace.rate > 0
+                && let (Some(since), Some(now)) = (self.since, now)
+            {
+                self.waited += now.saturating_duration_since(since);
+            }
+            self.since = now.filter(|_| gave);
+        }
+        // Otherwise woken for something else (the stream has no room yet, the timer): as it was.
         let Some(since) = self.since else {
             return Poll::Pending;
         };
-        // The wait ends `stall` after the frame was given or the last byte went out, whichever
-        // came later.
-        let taken = &self.taken;
+        // The wait ends `idle` after the frame was given or the last byte went out, whichever
+        // came later; with a least rate, no later than when the waits together come to what the
+        // bytes gone out allow. Neither moment ever moves back, so a timer set for one of them
+        // fires no later than the next.
+        let (taken, waited) = (&self.taken, self.waited);
         let due = || {
-            taken
+            let moved = taken
                 .as_ref()
                 .and_then(|taken| taken.last())
-                .map_or(since, |last| last.max(since))
-                + stall
+                .map_or(since, |last| last.max(since));
+            let stalled = moved + pace.idle;
+            match pace.allowed(taken.as_ref().map_or(0, |taken| taken.bytes())) {
+                Some(allowed) => stalled.min(since + allowed.saturating_sub(waited)),
+                None => stalled,
+            }
         };
         let timer = self
             .timer
@@ -846,31 +1042,48 @@ pub struct StalledError;
 
 impl std::fmt::Display for StalledError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the client stopped sending the request body")
+        f.write_str("the client did not send the request body in its time")
     }
 }
 
 impl std::error::Error for StalledError {}
 
-/// A request body that must keep moving: with no frame for `stall` it ends with `StalledError`. A
-/// body that is already complete (no body, or one hyper has buffered) never arms the timer. The
-/// timer lives in the body (pinned once boxed) and is set again at each wait, not made anew.
+/// A request body that must keep moving: with no frame for the idle time of its `Pace` it ends
+/// with `StalledError`. A body that is already complete (no body, or one hyper has buffered)
+/// never arms the timer. The timer lives in the body (pinned once boxed) and is set again at each
+/// wait, not made anew.
+///
+/// With a least rate the waits for the client are added up, and the body ends the same way when
+/// they come to more than the idle time and the time its bytes so far take at that rate. What is
+/// counted is the time a frame was asked for and none was there: a handler that reads slowly (an
+/// upstream that takes the body slowly) is not held against the client. With a time for the whole
+/// (`read_body`), a body that has more to come when that has passed since it was made, at its
+/// request's head, ends the same way, whoever was slow.
 pub struct StalledBody {
     inner: Body,
-    stall: Duration,
+    pace: Pace,
     timer: tokio::time::Sleep,
-    /// The timer is set for the wait under way.
-    armed: bool,
+    /// Since when the wait under way has lasted (the timer is set for it).
+    waiting: Option<tokio::time::Instant>,
+    /// With a least rate: the waits before the one under way, together, and the bytes come.
+    waited: Duration,
+    received: u64,
+    /// With a time for the whole: when it has passed.
+    due: Option<tokio::time::Instant>,
 }
 
 impl StalledBody {
-    pub fn new(inner: Body, stall: Duration) -> StalledBody {
+    /// For a request whose head came now.
+    pub fn new(inner: Body, pace: Pace) -> StalledBody {
         StalledBody {
             inner,
-            stall,
+            pace,
             // Not registered with the runtime until it is set and polled.
             timer: tokio::time::sleep_until(far_future()),
-            armed: false,
+            waiting: None,
+            waited: Duration::ZERO,
+            received: 0,
+            due: pace.whole.map(|whole| tokio::time::Instant::now() + whole),
         }
     }
 }
@@ -907,15 +1120,35 @@ impl http_body::Body for StalledBody {
         let this = unsafe { self.get_unchecked_mut() };
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
-                this.armed = false;
+                let waiting = this.waiting.take();
+                // The clock is read for the limits that need it alone: with neither, as by
+                // default, a frame costs nothing here.
+                if this.pace.rate > 0 || this.due.is_some() {
+                    let now = tokio::time::Instant::now();
+                    if let Some(since) = waiting {
+                        this.waited += now.saturating_duration_since(since);
+                    }
+                    if let Some(Ok(frame)) = &frame {
+                        this.received += frame.data_ref().map_or(0, |data| data.len() as u64);
+                        if this.due.is_some_and(|due| now >= due) && !this.inner.is_end_stream() {
+                            return Poll::Ready(Some(Err(Box::new(StalledError))));
+                        }
+                    }
+                }
                 Poll::Ready(frame)
             }
             Poll::Pending => {
                 // SAFETY: a projection of the pinned `self` to its `timer` field (see above).
                 let mut timer = unsafe { Pin::new_unchecked(&mut this.timer) };
-                if !this.armed {
-                    timer.as_mut().reset(tokio::time::Instant::now() + this.stall);
-                    this.armed = true;
+                if this.waiting.is_none() {
+                    let now = tokio::time::Instant::now();
+                    let mut wait = this.pace.idle;
+                    if let Some(allowed) = this.pace.allowed(this.received) {
+                        wait = wait.min(allowed.saturating_sub(this.waited));
+                    }
+                    let until = now + wait;
+                    timer.as_mut().reset(this.due.map_or(until, |due| due.min(until)));
+                    this.waiting = Some(now);
                 }
                 if timer.poll(cx).is_ready() {
                     return Poll::Ready(Some(Err(Box::new(StalledError))));
@@ -1016,10 +1249,19 @@ impl<T> Io<T> {
         Io { inner, activity }
     }
 
-    fn watch<R>(&self, polled: Poll<std::io::Result<R>>) -> Poll<std::io::Result<R>> {
+    fn watch(&self, polled: Poll<std::io::Result<()>>) -> Poll<std::io::Result<()>> {
         match &polled {
             Poll::Pending => self.activity.write_waits(),
-            Poll::Ready(_) => self.activity.write_moved(),
+            Poll::Ready(_) => self.activity.write_moved(0),
+        }
+        polled
+    }
+
+    /// The same for a write, whose bytes are counted.
+    fn wrote(&self, polled: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        match &polled {
+            Poll::Pending => self.activity.write_waits(),
+            Poll::Ready(written) => self.activity.write_moved(*written.as_ref().unwrap_or(&0)),
         }
         polled
     }
@@ -1037,7 +1279,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
             return Poll::Ready(Err(cut_error()));
         }
         let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
-        self.watch(polled)
+        self.wrote(polled)
     }
 
     fn poll_write_vectored(
@@ -1049,7 +1291,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Io<T> {
             return Poll::Ready(Err(cut_error()));
         }
         let polled = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.watch(polled)
+        self.wrote(polled)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1320,6 +1562,148 @@ mod tests {
         );
     }
 
+    /// Past half of the port's places an address may hold less, by what is left of the rest: the
+    /// addresses that hold the most are refused first, and a few of them do not take the port.
+    #[test]
+    fn past_half_of_the_port_an_address_holds_its_share_of_what_is_left() {
+        let limits = Limits::default();
+        let admission = Admission::new(&limits);
+        let (max, per_ip) = (limits.max_connections, limits.max_per_ip);
+        assert_eq!((max, per_ip), (16_384, 256));
+        // Up to half: the whole limit. Past it: scaled by what is left, and never under four
+        // while a place is left.
+        assert_eq!(admission.share(0), 256);
+        assert_eq!(admission.share(max / 2), 256);
+        assert_eq!(admission.share(max * 3 / 4), 128);
+        assert_eq!(admission.share(max - 1024), 32);
+        assert_eq!(admission.share(max - 64), LEAST_SHARE);
+        assert_eq!(admission.share(max - 1), LEAST_SHARE);
+        // 64 addresses, each taking all it is given: 16 384 places before, two thirds of them now.
+        let address = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+        let mut held = Vec::new();
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for n in 0..64 {
+                if let Some(permit) = admission.admit(address(n), false) {
+                    held.push(permit);
+                    progress = true;
+                }
+            }
+        }
+        let open = admission.open();
+        assert!((max * 64 / 100..=max * 68 / 100).contains(&open), "{open} of {max}");
+        // Another address still finds places, more than a browser asks for; and one behind a
+        // trusted proxy is not counted against any address.
+        let other = address(1000);
+        let others: Vec<_> = (0..50).map_while(|_| admission.admit(other, false)).collect();
+        assert_eq!(others.len(), 50);
+        assert!(admission.admit(address(0), false).is_none(), "one that holds its share");
+        assert!(admission.admit(address(0), true).is_some());
+        // What they give back is theirs to take again.
+        held.truncate(held.len() / 2);
+        assert!(admission.admit(address(0), false).is_some());
+
+        // No limit for an address, or one that is half of the port and more: nothing is scaled.
+        for per_ip in [0, 8, 16] {
+            let admission = Admission::new(&Limits {
+                max_connections: 16,
+                max_per_ip: per_ip,
+                ..Limits::default()
+            });
+            assert_eq!(admission.share(15), per_ip);
+        }
+        // A small port: the least share is not more than the limit itself.
+        let small = Admission::new(&Limits {
+            max_connections: 16,
+            max_per_ip: 2,
+            ..Limits::default()
+        });
+        assert_eq!((small.share(8), small.share(15)), (2, 2));
+    }
+
+    /// WEB_MAX_NEW_CONNECTIONS_PER_IP: so many new connections of an address in one second.
+    #[test]
+    fn new_connections_of_an_address_are_counted_by_the_second() {
+        let limits = Limits {
+            max_new_per_ip: 3,
+            ..Limits::default()
+        };
+        let mut admission = Admission::new(&limits);
+        let a: IpAddr = "203.0.113.1".parse().unwrap();
+        let b: IpAddr = "203.0.113.2".parse().unwrap();
+        let stop = watch::channel(false).1;
+        // Three in the second, open or closed again; the fourth is refused, and holds no place.
+        drop(admission.admit(a, false).unwrap());
+        let kept = admission.admit(a, false).unwrap();
+        drop(admission.admit(a, false).unwrap());
+        assert_eq!(admission.take(Some(address_key(a)), true).err(), Some(Full::Rate));
+        assert_eq!(admission.open(), 1);
+        // Another address has its own count; a trusted proxy none; a tunnel on a stream of a
+        // connection is not a new connection.
+        assert!(admission.admit(b, false).is_some());
+        for _ in 0..5 {
+            assert!(admission.admit(a, true).is_some());
+        }
+        let place = Place::new(kept, stop, Activity::new());
+        let _tunnel = place.tunnel(Version::HTTP_2).unwrap();
+        // The next second: counted anew.
+        let later = Arc::get_mut(&mut admission).is_none();
+        assert!(later, "the place holds it");
+        drop(admission);
+        let mut admission = Admission::new(&limits);
+        for _ in 0..3 {
+            drop(admission.admit(a, false).unwrap());
+        }
+        assert!(admission.admit(a, false).is_none());
+        Arc::get_mut(&mut admission).unwrap().since -= Duration::from_secs(1);
+        assert!(admission.admit(a, false).is_some());
+
+        // With no limit of open connections for an address, the rate still counts.
+        let admission = Admission::new(&Limits {
+            max_per_ip: 0,
+            max_new_per_ip: 1,
+            ..Limits::default()
+        });
+        let _first = admission.admit(a, false).unwrap();
+        assert!(admission.admit(a, false).is_none());
+    }
+
+    /// An address that came and went is forgotten: at once without the rate, and once its
+    /// second has passed with it.
+    #[test]
+    fn addresses_with_nothing_open_are_not_kept() {
+        let address = |n: u32| IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+        let kept = |admission: &Admission| -> usize {
+            admission
+                .per_ip
+                .iter()
+                .map(|shard| shard.0.lock().unwrap().counts.len())
+                .sum()
+        };
+        let admission = Admission::new(&Limits::default());
+        for n in 0..1000 {
+            drop(admission.admit(address(n), false).unwrap());
+        }
+        assert_eq!(kept(&admission), 0);
+        let mut admission = Admission::new(&Limits {
+            max_new_per_ip: 10,
+            ..Limits::default()
+        });
+        for n in 0..20_000 {
+            drop(admission.admit(address(n), false).unwrap());
+        }
+        assert_eq!(kept(&admission), 20_000, "for the second they were counted in");
+        // A second on, the passes that the next arrivals bring drop them: a shard is swept when
+        // it has grown to twice what the last pass left it.
+        Arc::get_mut(&mut admission).unwrap().since -= Duration::from_secs(1);
+        for n in 20_000..40_000 {
+            drop(admission.admit(address(n), false).unwrap());
+        }
+        let left = kept(&admission);
+        assert!(left <= 20_000 + SHARDS, "{left}");
+    }
+
     /// A tunnel on a stream of a connection takes a place as its connection does: for the same
     /// address, or overall only behind a trusted proxy; and gives it back when it ends.
     #[test]
@@ -1405,11 +1789,118 @@ mod tests {
         let (when, due) = activity.next(&limits).unwrap();
         assert_eq!(due, Due::Cut);
         assert!(when <= Instant::now() + limits.stall);
-        activity.write_moved();
+        activity.write_moved(0);
         drop(flight);
         let (when, due) = activity.next(&limits).unwrap();
         assert_eq!(due, Due::Close);
         assert!(when > Instant::now() + limits.idle - Duration::from_secs(1));
+    }
+
+    /// `write` and the least rate of `write_idle`, on HTTP/1.x: the socket's bytes are the one
+    /// response's.
+    #[test]
+    fn an_http1_response_is_due_whole_and_at_its_least_rate() {
+        let whole = Limits {
+            write: Some(Duration::from_secs(5)),
+            ..Limits::default()
+        };
+        let activity = Activity::new();
+        let flight = activity.begin(Version::HTTP_11);
+        let (when, due) = activity.next(&whole).unwrap();
+        assert_eq!(due, Due::Cut);
+        assert!(when <= Instant::now() + Duration::from_secs(5));
+        assert!(when > Instant::now() + Duration::from_secs(4));
+        // A write that waits is due at the idle time, or with the whole, whichever is sooner.
+        activity.write_waits();
+        let (when, _) = activity.next(&whole).unwrap();
+        assert!(when <= Instant::now() + Duration::from_secs(5));
+        let (when, _) = activity.next(&Limits::default()).unwrap();
+        assert!(
+            when > Instant::now() + Duration::from_secs(29),
+            "without `write`: the idle time"
+        );
+        activity.write_moved(100);
+        // Ended: the connection is idle, and nothing is cut.
+        drop(flight);
+        assert_eq!(activity.next(&whole).unwrap().1, Due::Close);
+        // The streams of HTTP/2 are measured each in its task: not here.
+        let activity = Activity::new();
+        let _flight = activity.begin(Version::HTTP_2);
+        assert_eq!(activity.next(&whole), None);
+
+        // The least rate: 1000 bytes a second, and 10 s of standing still.
+        let paced = Limits {
+            write_idle: Some(Duration::from_secs(10)),
+            write_rate: 1000,
+            ..Limits::default()
+        };
+        let activity = Activity::new();
+        let _flight = activity.begin(Version::HTTP_11);
+        assert_eq!(activity.next(&paced), None, "nothing waits");
+        // 2000 bytes gone, and the writes have waited 11 s for them: 12 s are allowed, so the
+        // wait that begins now has one second, not ten.
+        activity.write_moved(2000);
+        activity.waited.store(11_000, Ordering::Relaxed);
+        activity.write_waits();
+        let (when, due) = activity.next(&paced).unwrap();
+        assert_eq!(due, Due::Cut);
+        assert!(when <= Instant::now() + Duration::from_secs(1));
+        assert!(when > Instant::now() + Duration::from_millis(900));
+        // Without the rate the same wait has the whole idle time.
+        let unpaced = Limits { write_rate: 0, ..paced };
+        assert!(activity.next(&unpaced).unwrap().0 > Instant::now() + Duration::from_secs(9));
+        // The bytes that went and the waits are counted: the time a write stood is added when it
+        // moves, and the next request starts from nothing.
+        activity.waited.store(0, Ordering::Relaxed);
+        activity.blocked.store(1, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(30));
+        activity.write_moved(500);
+        assert_eq!(activity.written.load(Ordering::Relaxed), 2500);
+        assert!(activity.waited.load(Ordering::Relaxed) >= 30);
+        assert_eq!(activity.blocked.load(Ordering::Acquire), 0);
+        drop(activity.begin(Version::HTTP_11));
+        assert_eq!(activity.written.load(Ordering::Relaxed), 0);
+        assert_eq!(activity.waited.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn what_a_least_rate_allows_is_the_idle_time_and_the_bytes_at_that_rate() {
+        let pace = Pace {
+            idle: Duration::from_secs(10),
+            rate: 500,
+            whole: None,
+        };
+        assert_eq!(pace.allowed(0), Some(Duration::from_secs(10)));
+        assert_eq!(pace.allowed(500), Some(Duration::from_secs(11)));
+        assert_eq!(pace.allowed(1_000_000), Some(Duration::from_secs(2010)));
+        assert!(pace.allowed(u64::MAX).unwrap() > Duration::from_secs(1 << 40));
+        assert_eq!(Pace { rate: 0, ..pace }.allowed(1000), None);
+        // The limits' own: `stall` unless the Caddyfile says otherwise for one of them.
+        let limits = Limits::default();
+        assert_eq!(
+            limits.write_pace(),
+            Pace {
+                idle: limits.stall,
+                rate: 0,
+                whole: None
+            }
+        );
+        assert_eq!(limits.body_pace(), limits.write_pace());
+        let set = Limits {
+            read_body_idle: Some(Duration::from_secs(5)),
+            read_body_rate: 500,
+            read_body: Some(Duration::from_secs(60)),
+            ..limits
+        };
+        assert_eq!(
+            set.body_pace(),
+            Pace {
+                idle: Duration::from_secs(5),
+                rate: 500,
+                whole: Some(Duration::from_secs(60))
+            }
+        );
+        assert_eq!(set.write_pace(), limits.write_pace());
     }
 
     #[test]
@@ -1447,7 +1938,12 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
         tx.send(Ok(Frame::data(Bytes::from_static(b"first")))).await.unwrap();
         let stream = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
-        let mut body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), Duration::from_millis(200)));
+        let pace = Pace {
+            idle: Duration::from_millis(200),
+            rate: 0,
+            whole: None,
+        };
+        let mut body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), pace));
         assert!(body.frame().await.unwrap().is_ok());
         // Moving within the limit: the timer is set again, not run out.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1459,5 +1955,215 @@ mod tests {
         assert_eq!(body_fault(&*error), Some(http::StatusCode::REQUEST_TIMEOUT));
         assert!(started.elapsed() >= Duration::from_millis(150));
         drop(tx);
+    }
+
+    /// A request body that trickles: each frame comes within the idle time, and with a least
+    /// rate the waits for them are counted together.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_slower_than_its_least_rate_fails() {
+        use http_body_util::BodyExt;
+        let trickle = |pace: Pace| {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
+            let stream = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+            let body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), pace));
+            // Ten bytes every two seconds: five bytes a second.
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if tx
+                        .send(Ok(Frame::data(Bytes::from_static(b"0123456789"))))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            body
+        };
+        let idle = Duration::from_secs(5);
+        // No least rate: it goes on for as long as it likes.
+        let mut body = trickle(Pace {
+            idle,
+            rate: 0,
+            whole: None,
+        });
+        for _ in 0..100 {
+            assert!(body.frame().await.unwrap().is_ok());
+        }
+        // Four bytes a second: it keeps up.
+        let mut body = trickle(Pace {
+            idle,
+            rate: 4,
+            whole: None,
+        });
+        for _ in 0..100 {
+            assert!(body.frame().await.unwrap().is_ok());
+        }
+        // Seven: each two seconds bring ten bytes, 1.43 s' worth, and the five seconds of the idle
+        // time are spent in the wait for the seventh frame.
+        let mut body = trickle(Pace {
+            idle,
+            rate: 7,
+            whole: None,
+        });
+        let started = tokio::time::Instant::now();
+        let mut frames = 0;
+        let error = loop {
+            match body.frame().await.unwrap() {
+                Ok(_) => frames += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(body_fault(&*error), Some(http::StatusCode::REQUEST_TIMEOUT));
+        assert_eq!(frames, 6);
+        let after = started.elapsed();
+        assert!(
+            after > Duration::from_secs(13) && after < Duration::from_secs(14),
+            "{after:?}"
+        );
+    }
+
+    /// `read_body`: the body whole within that of its request's head, however it moves.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_not_whole_in_its_time_fails() {
+        use http_body_util::BodyExt;
+        let pace = Pace {
+            idle: Duration::from_secs(5),
+            rate: 0,
+            whole: Some(Duration::from_secs(7)),
+        };
+        let send = |tx: tokio::sync::mpsc::Sender<Result<Frame<Bytes>, BoxError>>, count: usize| async move {
+            for _ in 0..count {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if tx
+                    .send(Ok(Frame::data(Bytes::from_static(b"0123456789"))))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        };
+        // Moving all the time, and too long: ended at seven seconds, in the wait for the frame of
+        // the eighth.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let stream = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let mut body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), pace));
+        tokio::spawn(send(tx, 100));
+        let started = tokio::time::Instant::now();
+        let mut frames = 0;
+        let error = loop {
+            match body.frame().await.unwrap() {
+                Ok(_) => frames += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(body_fault(&*error), Some(http::StatusCode::REQUEST_TIMEOUT));
+        assert_eq!(frames, 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        // Whole within it: passes.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let stream = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), pace));
+        tokio::spawn(send(tx, 3));
+        assert_eq!(body.collect().await.unwrap().to_bytes().len(), 30);
+        // A handler that comes to read it late finds what is there, and the end with it: only a
+        // body with more to come is past its time.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
+        let stream = http_body_util::StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let mut body = crate::body::boxed(StalledBody::new(crate::body::boxed(stream), pace));
+        tx.send(Ok(Frame::data(Bytes::from_static(b"all")))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(
+            body.frame().await.unwrap().is_err(),
+            "more may come: the channel is open"
+        );
+    }
+
+    /// The task of an HTTP/2 stream under `write` and under the least rate.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_s_task_is_dropped_when_its_response_is_late_or_too_slow() {
+        // `write`: a task that waits for its response (an upstream that does not answer) is
+        // dropped when the whole time has passed.
+        let pace = Pace {
+            idle: Duration::from_secs(30),
+            rate: 0,
+            whole: Some(Duration::from_secs(3)),
+        };
+        let started = tokio::time::Instant::now();
+        let mut unsent = Unsent::new(&pace);
+        let mut first = true;
+        let handler = std::future::poll_fn(|_| {
+            if std::mem::take(&mut first) {
+                handled_on_stream();
+            }
+            Poll::<()>::Pending
+        });
+        let mut task = std::pin::pin!(handler);
+        std::future::poll_fn(|cx| unsent.poll(task.as_mut(), &pace, cx)).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        // A task in which no request's handler ran (hyper's, for a tunnel's writes) has no such
+        // time, whatever ran on the thread before it.
+        handled_on_stream();
+        let mut unsent = Unsent::new(&pace);
+        let mut task = std::pin::pin!(tokio::time::sleep(Duration::from_secs(600)));
+        let started = tokio::time::Instant::now();
+        std::future::poll_fn(|cx| unsent.poll(task.as_mut(), &pace, cx)).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(600));
+
+        // The least rate. A task that gives a frame of 100 bytes whenever it runs, and whose
+        // client takes one every four seconds: 25 bytes a second.
+        let slow = |rate: u64| async move {
+            let pace = Pace {
+                idle: Duration::from_secs(10),
+                rate,
+                whole: None,
+            };
+            let taken = Arc::new(Taken::new());
+            let noted = taken.clone();
+            let mut first = true;
+            let mut sleep = Box::pin(tokio::time::sleep(Duration::from_secs(4)));
+            let mut frames = 0u32;
+            let task = std::future::poll_fn(|cx| {
+                if first {
+                    first = false;
+                    NOTED.set(Some(noted.clone()));
+                    LAST_POLL.set(BodyPoll::Gave);
+                    let _ = sleep.as_mut().poll(cx);
+                    return Poll::<()>::Pending;
+                }
+                // The frame in hand goes out when the client takes it; the next is given at once.
+                if sleep.as_mut().poll(cx).is_ready() {
+                    noted.now(100);
+                    frames += 1;
+                    if frames == 50 {
+                        return Poll::Ready(());
+                    }
+                    sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(4));
+                    let _ = sleep.as_mut().poll(cx);
+                    LAST_POLL.set(BodyPoll::Gave);
+                }
+                Poll::Pending
+            });
+            let mut task = std::pin::pin!(task);
+            let mut unsent = Unsent::new(&pace);
+            let started = tokio::time::Instant::now();
+            std::future::poll_fn(|cx| unsent.poll(task.as_mut(), &pace, cx)).await;
+            (taken.bytes(), started.elapsed())
+        };
+        // No least rate, and one it keeps up with: the response goes out whole.
+        assert_eq!(slow(0).await, (5000, Duration::from_secs(200)));
+        assert_eq!(slow(20).await, (5000, Duration::from_secs(200)));
+        // 45 bytes a second: every four seconds bring 2.2 s' worth, and the ten seconds of the
+        // idle time are spent in the wait for the fifth frame to go.
+        let (bytes, after) = slow(45).await;
+        assert_eq!(bytes, 400);
+        assert!(
+            after > Duration::from_secs(18) && after < Duration::from_secs(19),
+            "{after:?}"
+        );
     }
 }

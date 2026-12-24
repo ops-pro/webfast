@@ -155,6 +155,18 @@ fn answer(seen: &Seen, request: Request<hyper::body::Incoming>) -> Response<Full
         }
         "/api/ttl" => page(&path).into(),
         "/api/default" => page(&path).into(),
+        // Says nothing of caching.
+        p if p.starts_with("/api/plain") => page(&path).into(),
+        // Says nothing of caching, and sets a cookie.
+        p if p.starts_with("/api/session") => {
+            response = response.header("set-cookie", "sid=1; Path=/");
+            page(&path).into()
+        }
+        // Each client's own, by its cookie.
+        p if p.starts_with("/api/mine") => {
+            let who = headers.get("cookie").and_then(|v| v.to_str().ok()).unwrap_or("nobody");
+            page(who).into()
+        }
         "/api/stale" | "/api/flaky" => {
             if seen.failing.load(Ordering::SeqCst) {
                 response = response.status(503);
@@ -315,6 +327,120 @@ async fn until_stored(port: u16, path: &str) {
         webfast_core::cache::is_stored(&hostport, path)
     })
     .await;
+}
+
+/// Waits until `count` responses are stored for the server at `port`, whatever their keys hold.
+async fn until_stored_count(port: u16, count: usize) {
+    let hostport = format!("127.0.0.1:{port}");
+    until(&format!("{count} stored"), || {
+        webfast_core::cache::stored_for(&hostport) == count
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn each_directive_under_a_prefix_of_its_own_keeps_its_own_answers() {
+    let (one, two) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
+    let (first, second) = (upstream(one.clone()).await, upstream(two.clone()).await);
+    let text = format!(
+        ":0 {{\n\thandle_path /a/* {{\n\t\tcache\n\t\treverse_proxy {first}\n\t}}\n\thandle_path /b/* {{\n\t\tcache\n\t\treverse_proxy {second}\n\t}}\n}}\n"
+    );
+    let running = server::start(load(&text).unwrap()).await.unwrap();
+    let port = running.bound[0].1.port();
+    let hit = |got: Got| got.header("cache-status").contains("hit");
+    // Both ask their upstream for `/api/x`: one URI at the directive, two resources.
+    assert!(!hit(get(port, "/a/api/x", &[]).await));
+    until_stored_count(port, 1).await;
+    assert!(!hit(get(port, "/b/api/x", &[]).await), "the other application's answer");
+    assert_eq!((one.count("/api/x"), two.count("/api/x")), (1, 1));
+    until_stored_count(port, 2).await;
+    for path in ["/a/api/x", "/b/api/x"] {
+        assert!(hit(get(port, path, &[]).await), "{path}");
+    }
+    assert_eq!((one.count("/api/x"), two.count("/api/x")), (1, 1));
+    // A request that changes one leaves the other's in place.
+    send(port, Method::POST, "/a/api/x", &[]).await;
+    until_stored_count(port, 1).await;
+    assert!(hit(get(port, "/b/api/x", &[]).await));
+    assert!(!hit(get(port, "/a/api/x", &[]).await));
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn a_cookie_keeps_out_what_names_no_lifetime_unless_the_configuration_says() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(
+        &seen,
+        "cache /api/plain/a\n\tcache /api/page\n\tcache /api/plain/kept {\n\t\tignore_headers Cookie\n\t}\n\tcache /api/session/* {\n\t\tignore_headers Set-Cookie\n\t}\n\tcache /api/private {\n\t\tignore_headers Cache-Control\n\t}",
+    )
+    .await;
+    let hostport = format!("127.0.0.1:{port}");
+    let session = [("cookie", "session=1")];
+    let status = |got: &Got| got.header("cache-status").to_string();
+    // Nothing said of caching, and a cookie: one client's page is not kept for the next.
+    for _ in 0..2 {
+        assert_eq!(
+            status(&get(port, "/api/plain/a", &session).await),
+            "webfast; fwd=uri-miss"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.count("/api/plain/a"), 2);
+    assert_eq!(webfast_core::cache::stored_for(&hostport), 0);
+    // Asked for without one it is kept, and then answers everybody.
+    get(port, "/api/plain/a", &[]).await;
+    until_stored_count(port, 1).await;
+    assert!(status(&get(port, "/api/plain/a", &session).await).contains("hit"));
+    assert_eq!(seen.count("/api/plain/a"), 3);
+    // An answer that names its lifetime is the application's word that it may be shared.
+    assert!(status(&get(port, "/api/page", &session).await).ends_with("stored"));
+    until_stored_count(port, 2).await;
+    // `ignore_headers Cookie`: the configuration's word that the cookie changes nothing.
+    assert!(status(&get(port, "/api/plain/kept", &session).await).ends_with("stored"));
+    until_stored_count(port, 3).await;
+    assert!(status(&get(port, "/api/plain/kept", &[("cookie", "session=2")]).await).contains("hit"));
+    // `ignore_headers Set-Cookie`: kept, and the cookie stays with the client it was set for.
+    let first = get(port, "/api/session/s", &[]).await;
+    assert_eq!(first.header("set-cookie"), "sid=1; Path=/");
+    assert!(status(&first).ends_with("stored"));
+    until_stored_count(port, 4).await;
+    let next = get(port, "/api/session/s", &[]).await;
+    assert!(status(&next).contains("hit"));
+    assert!(!next.headers.contains_key("set-cookie"), "another client's cookie");
+    assert_eq!(next.text(), first.text());
+    // `ignore_headers Cache-Control`: `private` keeps nothing out, and the lifetime is the ttl.
+    get(port, "/api/private", &[]).await;
+    until_stored_count(port, 5).await;
+    assert!(status(&get(port, "/api/private", &[]).await).starts_with("webfast; hit; ttl=1"));
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn a_field_in_the_key_keeps_an_answer_for_each_of_its_values() {
+    let seen = Arc::new(Seen::default());
+    let (running, port) = start(&seen, "cache /api/mine {\n\t\tkey {\n\t\t\theaders Cookie\n\t\t}\n\t}").await;
+    let (ann, ben) = ([("cookie", "user=ann")], [("cookie", "user=ben")]);
+    // Nothing said of caching and a cookie: kept all the same, for that cookie.
+    let first = get(port, "/api/mine", &ann).await;
+    assert!(first.header("cache-status").ends_with("stored"));
+    assert!(first.text().contains("user=ann"));
+    until_stored_count(port, 1).await;
+    // Another cookie: another answer, its own.
+    let other = get(port, "/api/mine", &ben).await;
+    assert!(!other.header("cache-status").contains("hit"));
+    assert!(other.text().contains("user=ben"));
+    until_stored_count(port, 2).await;
+    for (who, cookie) in [("user=ann", &ann), ("user=ben", &ben)] {
+        let hit = get(port, "/api/mine", cookie).await;
+        assert!(hit.header("cache-status").contains("hit"), "{who}");
+        assert!(hit.text().contains(who), "{who}");
+    }
+    // None at all is a third.
+    let nobody = get(port, "/api/mine", &[]).await;
+    assert!(!nobody.header("cache-status").contains("hit"));
+    assert!(nobody.text().contains("nobody"));
+    assert_eq!(seen.count("/api/mine"), 3);
+    running.shutdown(Duration::from_secs(1)).await;
 }
 
 #[tokio::test]
@@ -820,7 +946,14 @@ fn what_the_plugin_has_and_webfast_does_not_is_refused() {
         ("cdn {\n\t\t\tprovider fastly\n\t\t}", "cdn is not supported"),
         ("mode bypass", "or `mode bypass_request`"),
         ("mode bypass_response", "or `mode bypass_request`"),
-        ("key {\n\t\t\tdisable_body\n\t\t}", "unsupported option"),
+        ("key {\n\t\t\tdisable_body\n\t\t}", "only `headers <field>...`"),
+        ("key {\n\t\t\theaders\n\t\t}", "only `headers <field>...`"),
+        ("key {\n\t\t\theaders Coo/kie\n\t\t}", "not a header name"),
+        ("ignore_headers", "`ignore_headers <field>...`"),
+        (
+            "ignore_headers Set-Cookie Authorization",
+            "ignore_headers takes Set-Cookie",
+        ),
     ] {
         let text = format!("{{\n\tcache {{\n\t\t{options}\n\t}}\n}}\n:0 {{\n\tcache\n\trespond ok\n}}\n");
         let error = load(&text).err().map(|e| e.to_string()).unwrap_or_default();
@@ -828,6 +961,18 @@ fn what_the_plugin_has_and_webfast_does_not_is_refused() {
         let in_site = format!(":0 {{\n\tcache {{\n\t\t{options}\n\t}}\n\trespond ok\n}}\n");
         let error = load(&in_site).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(message), "{options} in a site: {error}");
+    }
+    // What is not to be kept, and where the cache is not asked, is the directive's matcher (the
+    // example of docs/configuration.md).
+    let matched = ":0 {\n\t@shared {\n\t\tpath /catalog/* /static/*\n\t\tnot path /catalog/preview/*\n\t\tnot header Cookie *session=*\n\t}\n\tcache @shared\n\trespond ok\n}\n";
+    load(matched).unwrap();
+    // What it has of them: the fields a cache does not go by, and those added to its key.
+    for options in [
+        "ignore_headers Set-Cookie cache-control Expires Vary Cookie",
+        "key {\n\t\t\theaders Cookie Accept-Language\n\t\t\thide\n\t\t}",
+    ] {
+        let text = format!("{{\n\tcache {{\n\t\t{options}\n\t}}\n}}\n:0 {{\n\tcache\n\trespond ok\n}}\n");
+        load(&text).unwrap_or_else(|e| panic!("{options}: {e}"));
     }
 }
 

@@ -1803,6 +1803,76 @@ async fn a_field_the_server_sets_is_not_dropped_by_naming_it_in_connection() {
     running.shutdown(Duration::from_secs(1)).await;
 }
 
+/// `write` on HTTP/3: a response not written within that of its request's head has its stream
+/// reset, and what it held (the request to an upstream) is let go; the connection goes on.
+#[tokio::test]
+async fn an_http3_response_not_written_in_its_time_is_reset() {
+    use tokio::io::AsyncReadExt;
+    // An upstream that takes a request and answers nothing; it tells when the request is let go.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = listener.local_addr().unwrap();
+    let (gone, mut let_go) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let gone = gone.clone();
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while matches!(socket.read(&mut chunk).await, Ok(n) if n > 0) {}
+                let _ = gone.send(Instant::now());
+            });
+        }
+    });
+    let (certified, dir) = self_signed();
+    let text = format!(
+        "localhost:0 {{\n\ttls {cert} {key}\n\thandle /hold* {{\n\t\treverse_proxy {app}\n\t}}\n\thandle {{\n\t\trespond \"ok\"\n\t}}\n}}\n",
+        cert = dir.path().join("cert.pem").display(),
+        key = dir.path().join("key.pem").display()
+    );
+    let mut config = load(&text);
+    config.servers[0].limits.write = Some(Duration::from_millis(700));
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls(&certified.cert, b"h3")).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    let conn = endpoint
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)), "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn)).await.unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let ask = |path: &str| {
+        Request::get(format!("https://localhost:{port}{path}"))
+            .body(())
+            .unwrap()
+    };
+
+    let started = Instant::now();
+    let status = tokio::time::timeout(Duration::from_secs(5), h3_status(&mut send_request, ask("/hold"), None))
+        .await
+        .expect("the stream has ended");
+    let after = started.elapsed();
+    assert_eq!(status, None, "no answer came, and the stream was reset");
+    assert!(
+        after >= Duration::from_millis(500) && after < Duration::from_secs(3),
+        "reset after {after:?}"
+    );
+    let at = tokio::time::timeout(Duration::from_secs(5), let_go.recv())
+        .await
+        .expect("the request to the upstream was let go")
+        .unwrap();
+    assert!(at.duration_since(started) < Duration::from_secs(3));
+    // The connection's next request is answered as ever.
+    let status = h3_status(&mut send_request, ask("/"), None).await;
+    assert_eq!(status, Some(StatusCode::OK));
+
+    drop(send_request);
+    drive.abort();
+    upstream.abort();
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
 /// One request over HTTP/3 and the status it is answered with (`None`: the stream failed).
 async fn h3_status(
     send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,

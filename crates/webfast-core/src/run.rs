@@ -14,8 +14,10 @@
 //! percent (`off`: never; src/files.rs);
 //! WEB_MAX_FILE_IN_MEMORY (16MiB): larger files are served from disk (`off`: all in memory);
 //! WEB_MAX_CONNECTIONS (16384) and WEB_MAX_CONNECTIONS_PER_IP (256) open connections (0: no
-//! limit), WEB_STALL_TIMEOUT (30s): a response the client stops taking for that long ends its
-//! connection (src/guard.rs); WEB_TCP_CONGESTION (bbr; `system`: the kernel's default) for the
+//! limit), WEB_MAX_NEW_CONNECTIONS_PER_IP (0: no limit): the connections an address may make in
+//! one second, WEB_STALL_TIMEOUT (30s): a response the client stops taking for that long ends its
+//! connection (src/guard.rs); the limit of open files (RLIMIT_NOFILE) is raised to its hard value
+//! at startup, and a warning says when the connection limits ask for more; WEB_TCP_CONGESTION (bbr; `system`: the kernel's default) for the
 //! clients' TCP connections (src/sockets.rs); WEB_RUNTIME (`per-core`: a thread and runtime per
 //! listening socket, the default on Unix; `shared`: one runtime for all, src/server.rs);
 //! WEB_WORKERS (one per CPU; `auto`): the listening sockets per port, so the threads that serve
@@ -205,6 +207,9 @@ fn run_command() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if command != "validate" {
+        open_files(&config);
+    }
     if command == "validate" {
         for line in &checks {
             println!("{line}");
@@ -309,6 +314,7 @@ fn limits_from_env(config: &mut config::Config, workers: Option<usize>) -> Resul
     };
     let max_connections = count("WEB_MAX_CONNECTIONS")?;
     let max_per_ip = count("WEB_MAX_CONNECTIONS_PER_IP")?;
+    let max_new_per_ip = count("WEB_MAX_NEW_CONNECTIONS_PER_IP")?;
     let stall = match std::env::var("WEB_STALL_TIMEOUT") {
         Ok(value) => match config::parse_duration(&value) {
             Ok(d) if !d.is_zero() => Some(d),
@@ -412,11 +418,90 @@ fn limits_from_env(config: &mut config::Config, workers: Option<usize>) -> Resul
         if let Some(n) = max_per_ip {
             server.limits.max_per_ip = n;
         }
+        if let Some(n) = max_new_per_ip {
+            server.limits.max_new_per_ip = n;
+        }
         if let Some(d) = stall {
             server.limits.stall = d;
         }
     }
     Ok(())
+}
+
+/// The files a server with these limits of open connections, one for each port, may have open at
+/// once: a socket for each connection and one more for its request at an upstream (or the file
+/// it is sent from disk), and what the server holds besides (the listening sockets, the logs, the
+/// resolver). HAProxy reckons its own limit the same way. `None`: a port has no limit of
+/// connections, and nothing to reckon from.
+fn open_files_needed(max_connections: impl Iterator<Item = usize>) -> Option<u64> {
+    let mut connections = 0u64;
+    for max in max_connections {
+        if max == 0 {
+            return None;
+        }
+        connections = connections.saturating_add(max as u64);
+    }
+    Some(connections.saturating_mul(2).saturating_add(OPEN_FILES_BESIDES))
+}
+
+const OPEN_FILES_BESIDES: u64 = 256;
+
+/// The process's limit of open files (RLIMIT_NOFILE), its soft value raised to the hard one: the
+/// soft one is 1024 wherever nothing set it (systemd's default, a login shell's), and a server
+/// is what the hard one is there for; Go's runtime does the same for Caddy. What it was, and what
+/// it is now. `None` on other systems than Linux (the server's own; nothing is looked at
+/// elsewhere) and when the limit cannot be read.
+#[cfg(target_os = "linux")]
+fn raise_open_files() -> Option<(u64, u64)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a pointer to a struct of the call's own type, which outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    let was = limit.rlim_cur;
+    if limit.rlim_cur < limit.rlim_max {
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: a pointer to a struct of the call's own type, which outlives the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            limit = raised;
+        }
+    }
+    Some((was, limit.rlim_cur))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_open_files() -> Option<(u64, u64)> {
+    None
+}
+
+/// Raises the limit of open files and says when the configuration's connection limits ask for
+/// more than it: past it `accept` fails for everybody, where the connection limits would have
+/// refused the one too many.
+fn open_files(config: &config::Config) {
+    let Some((was, limit)) = raise_open_files() else {
+        return;
+    };
+    if limit != was {
+        tracing::info!(
+            from = was,
+            to = limit,
+            "open files limit (RLIMIT_NOFILE) raised to its hard value"
+        );
+    }
+    let needed = open_files_needed(config.servers.iter().map(|server| server.limits.max_connections));
+    if let Some(needed) = needed.filter(|needed| *needed > limit) {
+        tracing::warn!(
+            limit,
+            needed,
+            "the open files limit (RLIMIT_NOFILE) is under what the connection limits allow (two files for each              connection of WEB_MAX_CONNECTIONS on each port): raise it (LimitNOFILE=, ulimit -n, docker --ulimit              nofile=) or lower WEB_MAX_CONNECTIONS, or accepting fails for every client once it is reached"
+        );
+    }
 }
 
 fn init_tracing(debug: bool) {
@@ -762,5 +847,37 @@ fn healthcheck(url: Option<&str>) -> ExitCode {
             eprintln!("unhealthy: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_open_files_a_server_needs_follow_its_connection_limits() {
+        // The defaults on two ports: a connection and its upstream's for each place, and the rest.
+        assert_eq!(open_files_needed([16_384, 16_384].into_iter()), Some(65_536 + 256));
+        assert_eq!(open_files_needed([100].into_iter()), Some(456));
+        assert_eq!(open_files_needed(std::iter::empty()), Some(256));
+        // A port with no limit: nothing to reckon from.
+        assert_eq!(open_files_needed([16_384, 0].into_iter()), None);
+        assert_eq!(open_files_needed([usize::MAX, usize::MAX].into_iter()), Some(u64::MAX));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_files_limit_is_raised_to_its_hard_value() {
+        let (was, now) = raise_open_files().expect("a limit");
+        assert!(now >= was);
+        // Raised already: nothing more to raise, and it says so.
+        assert_eq!(raise_open_files(), Some((now, now)));
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a pointer to a struct of the call's own type, which outlives the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (now, now));
     }
 }

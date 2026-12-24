@@ -875,7 +875,7 @@ impl ReverseProxy {
             Some(Err(full)) => {
                 tracing::debug!(client = %ctx.client_ip, limit = ?full, "tunnel refused: too many connections open");
                 let status = match full {
-                    Full::Address => StatusCode::TOO_MANY_REQUESTS,
+                    Full::Address | Full::Rate => StatusCode::TOO_MANY_REQUESTS,
                     Full::Server => StatusCode::SERVICE_UNAVAILABLE,
                 };
                 return ctx.fail(status, None);

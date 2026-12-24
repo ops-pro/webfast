@@ -14,7 +14,7 @@ Docker image starts with it.
 | Kind           | Supported                                                                                                                                                                                                                                                                                                                                      |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Syntax         | blocks, quotes and backticks, comments, `\` line continuation, `{$ENV}` / `{$ENV:default}`, snippets `(name)`, `import <snippet>` / `import <file or glob>`                                                                                                                                                                                    |
-| Global options | `auto_https off|disable_redirects|disable_certs`, `email`, `acme_ca`, `acme_ca_root` (Automatic certificates), `admin off`, `http_port`, `https_port`, `grace_period`, `debug`, `order`, `servers [:port] { trusted_proxies static …, trusted_proxies_strict, client_ip_headers, protocols, strict_sni_host [on|insecure_off], timeouts { read_header, idle }, max_header_size <size> }`, `cache { … }` (Proxy cache), `log_policy { … }` (Log privacy)                                                                           |
+| Global options | `auto_https off|disable_redirects|disable_certs`, `email`, `acme_ca`, `acme_ca_root` (Automatic certificates), `admin off`, `http_port`, `https_port`, `grace_period`, `debug`, `order`, `servers [:port] { trusted_proxies static …, trusted_proxies_strict, client_ip_headers, protocols, strict_sni_host [on|insecure_off], timeouts { read_header, read_body, read_body_idle, write, write_idle, idle }` (Timeouts), `max_header_size <size> }`, `cache { … }` (Proxy cache), `log_policy { … }` (Log privacy)                                                                           |
 | Site           | addresses `:port`, `host`, `host:port`, `http://…`, `https://…` (several per block); `tls <cert> <key>` (repeatable: several certificates, each client gets one it can verify), `tls <email>`, or no `tls` at all: the certificate is obtained (Automatic certificates); each with or without a block of `protocols`, `ciphers`, `curves` (TLS versions, cipher suites and curves) and `client_auth { … }` (Client certificates); `log { output stdout\|stderr\|discard; format json\|console; privacy { … } }` (Log privacy); `handle_errors [<status codes>] { … }`                                                                                                                                |
 | Directives     | `root`, `header` (set, `+`add, `-`delete incl. `-Prefix*`, `?`default, `defer`), `request_header`, `request_body { max_size }`, `redir` (3xx, `permanent`, `temporary`, `html`), `rewrite`, `try_files`, `encode`, `route`, `handle`, `handle_path`, `error`, `respond`, `reverse_proxy`, `file_server`, `rate_limit` (Rate limits), `cache` (Proxy cache)                  |
 | Matchers       | `path`, `path_regexp`, `file` (`root`, `try_files`, `try_policy first_exist`), `not`, `host`, `method`, `header`, `client_ip`, `remote_ip`, `protocol`, `vars`, `vars_regexp` (on a placeholder); inline `*`, `/path`, `@name`                                                                                                                                                           |
@@ -189,6 +189,50 @@ handle_errors 5xx {
   its own.
 - `respond` with an error status is an answer, not a failure: `handle_errors` does not see it.
 
+### Timeouts
+
+`servers { timeouts { … } }` is Caddy's, for every site of the port:
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header    10s
+			read_body      5m
+			read_body_idle 30s 500
+			write          30m
+			write_idle     30s 1KiB
+			idle           5m
+		}
+	}
+}
+```
+
+| Option                                   | Default        | What it bounds                                                                                                                                                                                                 |
+| ---------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_header <duration>`                 | 30 s           | a request's head, from the connection's start and, on HTTP/1.1, from the end of the response before it                                                                                                         |
+| `read_body <duration>`                   | none           | a request's body whole, from its head: one that has more to come then is ended, and the proxy answers 408                                                                                                      |
+| `read_body_idle <duration> [<min_rate>]` | 30 s, no rate  | how long a request body may stand still. With `<min_rate>` (bytes a second: `500`, `1KiB`) the waits for the body together may come to this duration and the time its bytes so far take at that rate          |
+| `write <duration>`                       | none           | a response whole, from its request's head and whatever it waits for, an upstream too: past it the connection is cut (HTTP/1.1) or the stream reset (HTTP/2, HTTP/3), and the request to the upstream is let go |
+| `write_idle <duration> [<min_rate>]`     | 30 s, no rate  | how long a response may wait for its client to take more of it. With `<min_rate>`, the same reckoning as for a body: the waits for the client together                                                         |
+| `idle <duration>`                        | 5 min          | a connection with no request in progress                                                                                                                                                                       |
+
+- The two idle times are `WEB_STALL_TIMEOUT` unless written (Caddy: one minute each).
+- `read_body`, `write` and the least rates have no default, as in Caddy: an upload, a download, a
+  stream of events or a long poll may each take as long as it likes while it moves. They are for
+  a port whose requests are known to be short, or whose clients are not trusted to be honest: a
+  body sent a byte every 29 s, or a response taken as slowly, holds a connection and a request
+  at the upstream for as long as its client likes (docs/security.md).
+- A least rate is reckoned as Caddy reckons it — the idle time, and the time the bytes take at
+  the rate — against the time the server waited for the client alone. A response that waits for
+  its upstream (an event stream that says nothing) is not slow by it, nor a body whose handler
+  reads it slowly; Caddy counts from the start, pauses and all.
+- WebSocket tunnels are under none of these. HTTP/3 asks a little of every client already: 256 KiB
+  of a response each idle time.
+- `write_max_chunk` is read and does nothing (Caddy cuts its writes by it, to count between
+  them; here what the socket takes is counted). An idle time is not turned off (Caddy: a
+  negative value).
+
 ### Rate limits
 
 `rate_limit` is read as Caddy's [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit) plugin
@@ -288,6 +332,62 @@ example.com {
   `must-revalidate`). It is fresh for its `s-maxage`, `max-age` or `Expires`, otherwise for
   `ttl` (120 s); `default_cache_control` is the Cache-Control of an answer that has none (the
   client gets it too).
+- Cookies. An answer that names no lifetime of its own (no `s-maxage`, `max-age` or `Expires`;
+  a `default_cache_control` with a `max-age` names one) is not kept when its request carried a `Cookie`:
+  an application that says nothing of caching and was sent a session most likely answered that
+  session. The same answer to a request without a cookie is kept, and then answers everybody,
+  with a cookie or without; an answer that names its lifetime is kept whoever asked — that is
+  the application's word that it may be shared. An answer with `Set-Cookie` is not kept, and
+  what is stored never carries one.
+- The key is the scheme, the host and port, and the path and query: as the request has them at
+  the directive, and as the client sent them when a `handle_path` or `rewrite` before the
+  directive changed them — two `handle_path` blocks with a `cache` each keep their answers
+  apart. A `rewrite` before the directive that makes many addresses one (a query string
+  dropped, say) therefore does not make them one entry: each address asked for is kept by
+  itself. `key { headers <field>... }` (the plugin's) adds the values of request fields:
+
+  ```caddyfile
+  cache /api/account/* {
+  	key {
+  		headers Cookie
+  	}
+  }
+  ```
+
+  keeps an answer for each cookie, and gives it to that cookie alone; `headers Authorization`
+  does the same for a token, `headers Accept-Language` for a language the application chooses
+  without saying `Vary`. A field in the key is no longer a reason not to keep (the cookie rule
+  above, the `public` asked of an answer to Authorization), and the background requests for
+  such an answer carry it. Every value is an answer of its own in memory: for fields with few
+  values, or paths with few users.
+- `ignore_headers <field>...` (nginx's `proxy_ignore_headers`) is the configuration's word
+  against the application's, for the paths the directive matches: of a response `Set-Cookie`
+  (kept all the same, and stored without it: the client whose request brought the answer gets
+  its cookie, nobody after it does), `Cache-Control`, `Expires` (what they say of keeping and of
+  freshness is not read: `ttl` is the lifetime) and `Vary`; of a request `Cookie` (the cookie
+  rule above is off: for a site whose every visitor carries an analytics cookie and whose
+  pages are the same for all). An answer whose `Cache-Control` is set aside names no lifetime,
+  so the cookie rule holds for it unless `Cookie` is named too.
+
+  ```caddyfile
+  cache /catalog/* {
+  	ttl 5m
+  	ignore_headers Set-Cookie Cookie
+  }
+  ```
+
+- What is not to be kept, and where the cache is not to be asked, is the directive's matcher —
+  the place of nginx's `proxy_no_cache` and `proxy_cache_bypass` — since a request the directive
+  does not match neither reads the cache nor writes it:
+
+  ```caddyfile
+  @shared {
+  	path /catalog/* /static/*
+  	not path /catalog/preview/*
+  	not header Cookie *session=*
+  }
+  cache @shared
+  ```
 - The first client gets the answer as it comes, and the cache keeps its frames on the side; once
   it has ended whole, a background thread stores it: each encoding the site's `encode` lists is
   made once, at the highest level (zstd 19, Brotli 11, gzip 9), and an upstream that sent its
@@ -316,7 +416,8 @@ example.com {
 - Ranges, WebSocket and requests for an event stream pass through; so do request URIs (path and
   query) that `regex { exclude <regexp> }` matches.
 - As with any shared cache, an answer that differs from one user to another must say so: `private`
-  or `no-store`, a Set-Cookie, or `Vary: Cookie`. The cache comes before `rate_limit` in the
+  or `no-store`, a Set-Cookie, or `Vary: Cookie` — above all one that names a `max-age`, which
+  is kept for everybody otherwise. The cache comes before `rate_limit` in the
   directive order (as in Caddy), so answers from it are not counted.
 - Misses are not collapsed: until an answer is stored, every request for it goes to the upstream.
 - `WEB_PROXY_CACHE_MEMORY` (64 MiB; `off`: nothing is kept) is what the stored answers take,
@@ -326,10 +427,13 @@ example.com {
   about again by its `reverse_proxy` to the same upstreams (as the Caddyfile names them), and
   what came from upstreams that no `reverse_proxy` names any more is dropped.
 - Background requests (revalidations, the upstream's own encodings) carry the headers of the
-  request that brought the answer, without its client's address, credentials and cookies.
+  request that brought the answer, without its client's address, credentials and cookies (but
+  those `key { headers }` names).
 - `cache_name` is the name in `Cache-Status`. Not supported: the plugin's storages (`redis`,
-  `badger`, `nuts`, `otter`, `olric`, `etcd`: the cache is in memory), `cdn`, `api`, `key`,
-  `cache_keys`, and the modes that set aside what an answer says (`bypass`, `bypass_response`).
+  `badger`, `nuts`, `otter`, `olric`, `etcd`: the cache is in memory), `cdn`, `api`, of `key`
+  all but `headers` (`hide` is read: the key is never shown), `cache_keys`, and the modes that
+  set aside all an answer says (`bypass`, `bypass_response`: `ignore_headers` names what is set
+  aside).
 
 ### Automatic certificates
 
@@ -1312,8 +1416,16 @@ Those an answer shows are checked by `compat/`:
   `WEB_RATE_LIMIT_KEYS` keys (the plugin: no bound); no metrics, no `distributed` limits.
 - A client's requests at the upstreams at once are limited (`WEB_MAX_UPSTREAM_REQUESTS_PER_IP`,
   256): Caddy has no such limit.
+- `servers { timeouts }`: the idle times of a request body and of a response are 30 s
+  (`WEB_STALL_TIMEOUT`; Caddy: a minute) and cannot be turned off; a least rate counts the time
+  spent waiting for the client, not all the time since the start; `write_max_chunk` does nothing;
+  there is no `timeouts` directive for a route (Timeouts).
 - `cache` is built in; Caddy needs the cache-handler plugin (Souin). Kept are GET answers with
-  status 200 only (Souin: also 203, 204, 301, 404, 410 and others, and answers with Set-Cookie);
+  status 200 only (Souin: also 203, 204, 301, 404, 410 and others, and in its older releases
+  answers with Set-Cookie); an answer that names no lifetime is not kept for a request with
+  a Cookie (Souin does not look at a request's cookies); `ignore_headers` is nginx's, not the
+  plugin's; of the plugin's `key` only `headers`, and the key always holds the scheme, host,
+  path and query;
   one entry per URI, every encoding made from it (Souin stores what `encode` made, a variant per
   Accept-Encoding, each from the upstream); stored after the first client has its answer, so a
   miss's `Cache-Status` says `stored` before it is (Souin answers once stored); `stale` lets every
@@ -1359,8 +1471,9 @@ its own, documented there; a variable of a module the binary was built without s
 | `WEB_DNS_TIMEOUT`                  | `5s`        | one DNS query at most; a name that does not resolve answers 502 until it does |
 | `WEB_DNS_IPV6`                     | `on`        | `off`: upstream names are resolved to IPv4 addresses only |
 | `WEB_MAX_CONNECTIONS`              | `16384`     | open connections, TCP and QUIC together, a WebSocket tunnel on an HTTP/2 stream being one more; `0`: no limit                                                                                                                                                      |
-| `WEB_MAX_CONNECTIONS_PER_IP`       | `256`       | open connections per client address (an IPv6 /64 is one; trusted proxies are exempt), a WebSocket tunnel on an HTTP/2 stream being one more; `0`: no limit                                                                                                         |
-| `WEB_STALL_TIMEOUT`                | `30s`       | a response the client stops taking, or a request body it stops sending, for this long ends it (on HTTP/2 the stream alone, when only it is not taken)                                                                                                              |
+| `WEB_MAX_CONNECTIONS_PER_IP`       | `256`       | open connections per client address (an IPv6 /64 is one; trusted proxies are exempt), a WebSocket tunnel on an HTTP/2 stream being one more; `0`: no limit. Past half of `WEB_MAX_CONNECTIONS` an address may hold less: this, scaled by what is left of the other half, 4 at least (docs/operations.md, Limits) |
+| `WEB_MAX_NEW_CONNECTIONS_PER_IP`   | `0`         | new connections a client address may make in one second, TCP and QUIC together, refused before the handshake (an IPv6 /64 is one; trusted proxies are exempt); `0`: no limit                                                                                       |
+| `WEB_STALL_TIMEOUT`                | `30s`       | a response the client stops taking, or a request body it stops sending, for this long ends it (on HTTP/2 the stream alone, when only it is not taken); `timeouts { write_idle, read_body_idle }` say otherwise for a port (Timeouts)                               |
 | `WEB_TCP_CONGESTION`               | `bbr`       | TCP congestion control for the clients' connections; `system`: the kernel's default                                                                                                                                                                                |
 | `WEB_LOG_FLUSH_MS`                 | `10`        | access log lines are written in batches this often by a background thread; a full queue drops lines (counted) instead of slowing requests                                                                                                                          |
 

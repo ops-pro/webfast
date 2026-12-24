@@ -1,15 +1,16 @@
 //! `cache` (cargo feature `proxy-cache`): responses of `reverse_proxy` kept in memory and answered
 //! from there, in the Caddyfile syntax of Caddy's cache-handler (Souin) — the global `cache` option
 //! and the `cache` directive, with `ttl`, `stale`, `default_cache_control`,
-//! `max_cacheable_body_bytes`, `cache_name`, `regex { exclude }` and `mode strict` or
-//! `mode bypass_request`.
+//! `max_cacheable_body_bytes`, `cache_name`, `regex { exclude }`, `key { headers }` and
+//! `mode strict` or `mode bypass_request` — and `ignore_headers`, nginx's `proxy_ignore_headers`.
 //!
 //! The client is answered first. On a miss the upstream's body goes to the client as it comes,
 //! and its frames (`Bytes`: shared, not copied) are kept on the side before `encode` sees them;
 //! once the body has ended whole, the response goes to the worker thread through a bounded queue
 //! (full: it is not stored). Whether it may be stored is decided from its headers on the way
 //! (RFC 9111 for a shared cache, and stricter: GET, 200, no Set-Cookie, no `Vary` but on
-//! Accept-Encoding, never an event stream). The worker decodes a body the upstream encoded
+//! Accept-Encoding, never an event stream, and nothing that names no lifetime of its own when the
+//! request had a Cookie: `storable`). The worker decodes a body the upstream encoded
 //! (bounded, against bombs), prepares each encoding the site's `encode` lists at the highest
 //! level — first asking the upstream for those it may have itself, when it sent one encoded — and
 //! puts the entry in place whole.
@@ -29,6 +30,11 @@
 //! OPTIONS or TRACE) takes the stored response of its URI out when the upstream answers it 2xx or
 //! 3xx (RFC 9111 §4.4) — not when it arrives, and not when it is refused. A GET that carries a
 //! body is neither answered from the store nor kept: the body is no part of the key (`Carried`).
+//!
+//! The key is the scheme, the host and the URI at the directive, and with them the URI as the
+//! client sent it when a `handle_path`, `uri` or `rewrite` before the directive changed it (two
+//! directives that each strip their own prefix see one URI for two resources) and the values of
+//! the request fields `key { headers }` names (`also`).
 //!
 //! WEB_PROXY_CACHE_MEMORY (64 MiB) bounds what the entries take; past it, the entries not asked
 //! for since the last round go first (CLOCK). The store outlives a reload: an entry goes on with
@@ -108,6 +114,46 @@ pub struct Settings {
     /// it). A client then cannot send its request past a stored response, nor keep its answer out
     /// of the store; `mode strict`, the default, goes by what the request says (RFC 9111 §5.2.1).
     pub bypass_request: bool,
+    /// `ignore_headers`: the fields the cache does not go by.
+    pub ignore: Ignored,
+    /// `key { headers }`: request fields whose values are part of the key, so that an answer is
+    /// kept for each of them apart.
+    pub key_headers: Vec<HeaderName>,
+}
+
+/// `ignore_headers`, as nginx's `proxy_ignore_headers`: what the cache does not go by when it
+/// decides whether an answer is kept, and for how long.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ignored {
+    /// An answer with Set-Cookie is kept — without the field: the client that brought it gets
+    /// its cookie, and nobody is given another's.
+    pub set_cookie: bool,
+    /// The answer's Cache-Control is not read: `private`, `no-store` and `no-cache` keep nothing
+    /// out, and its lifetime is its Expires or `ttl`.
+    pub cache_control: bool,
+    /// The answer's Expires is not read.
+    pub expires: bool,
+    /// An answer is kept though it varies by more than Accept-Encoding, once for every request.
+    pub vary: bool,
+    /// The request's Cookie: an answer that names no lifetime of its own is kept though the
+    /// request had one.
+    pub cookie: bool,
+}
+
+impl Ignored {
+    /// Sets the field `name` (in any case); `false`: not one the cache reads.
+    pub fn set(&mut self, name: &str) -> bool {
+        let field = match name.to_ascii_lowercase().as_str() {
+            "set-cookie" => &mut self.set_cookie,
+            "cache-control" => &mut self.cache_control,
+            "expires" => &mut self.expires,
+            "vary" => &mut self.vary,
+            "cookie" => &mut self.cookie,
+            _ => return false,
+        };
+        *field = true;
+        true
+    }
 }
 
 impl Default for Settings {
@@ -120,6 +166,8 @@ impl Default for Settings {
             name: Arc::from(DEFAULT_NAME),
             exclude: None,
             bypass_request: false,
+            ignore: Ignored::default(),
+            key_headers: Vec::new(),
         }
     }
 }
@@ -127,6 +175,36 @@ impl Default for Settings {
 impl Settings {
     fn max_body(&self) -> usize {
         self.max_body.unwrap_or(MAX_MEMORY.load(Ordering::Relaxed) / 16)
+    }
+
+    /// The request field `name` is part of the key.
+    fn keyed(&self, name: &HeaderName) -> bool {
+        self.key_headers.contains(name)
+    }
+
+    /// What the key holds besides the scheme, the host and the URI at the directive (`uri`): the
+    /// URI as the client sent it, when what came before the directive changed it, and each field
+    /// of `key { headers }` with the request's values of it. Empty for most requests, and then
+    /// nothing is made. A line feed and a carriage return part its pieces: neither is in a URI or
+    /// in a field's value.
+    fn also(&self, ctx: &Ctx, uri: &str) -> Box<[u8]> {
+        let asked = ctx.orig_uri.path_and_query().map_or("/", PathAndQuery::as_str);
+        if asked == uri && self.key_headers.is_empty() {
+            return Box::default();
+        }
+        let mut also = Vec::new();
+        if asked != uri {
+            also.extend_from_slice(asked.as_bytes());
+        }
+        for name in &self.key_headers {
+            also.push(b'\n');
+            also.extend_from_slice(name.as_str().as_bytes());
+            for value in ctx.req.headers.get_all(name) {
+                also.push(b'\r');
+                also.extend_from_slice(value.as_bytes());
+            }
+        }
+        also.into_boxed_slice()
     }
 }
 
@@ -215,12 +293,15 @@ struct Key {
     hash: u64,
     https: bool,
     hostport: Box<str>,
+    /// The URI at the directive: what the upstream is asked for, unless the proxy changes it.
     uri: Box<str>,
+    /// What else tells its request from others of that URI (`Settings::also`); empty for most.
+    also: Box<[u8]>,
 }
 
 impl Key {
-    fn is(&self, https: bool, hostport: &str, uri: &str) -> bool {
-        self.https == https && self.hostport.eq_ignore_ascii_case(hostport) && &*self.uri == uri
+    fn is(&self, https: bool, hostport: &str, uri: &str, also: &[u8]) -> bool {
+        self.https == https && self.hostport.eq_ignore_ascii_case(hostport) && &*self.uri == uri && &*self.also == also
     }
 }
 
@@ -233,6 +314,7 @@ enum Keyed {
         hostport: HostPort,
         /// `None`: `/`.
         uri: Option<PathAndQuery>,
+        also: Box<[u8]>,
     },
     /// A revalidation: the entry's.
     Known(Key),
@@ -267,13 +349,27 @@ impl Keyed {
         }
     }
 
+    fn also(&self) -> &[u8] {
+        match self {
+            Keyed::Asked { also, .. } => also,
+            Keyed::Known(key) => &key.also,
+        }
+    }
+
     fn into_key(self) -> Key {
         match self {
-            Keyed::Asked { hash, https, .. } => Key {
+            Keyed::Asked {
                 hash,
                 https,
-                hostport: self.hostport().into(),
-                uri: self.uri().into(),
+                hostport,
+                uri,
+                also,
+            } => Key {
+                hash,
+                https,
+                hostport: hostport.as_str().into(),
+                uri: uri.as_ref().map_or("/", PathAndQuery::as_str).into(),
+                also,
             },
             Keyed::Known(key) => key,
         }
@@ -674,7 +770,7 @@ enum Fetching {
 }
 
 impl Fetching {
-    fn into_fetch(self, key: &Key) -> Arc<Fetch> {
+    fn into_fetch(self, key: &Key, keyed: &[HeaderName]) -> Arc<Fetch> {
         match self {
             Fetching::Ready(fetch) => fetch,
             Fetching::Sent {
@@ -687,7 +783,7 @@ impl Fetching {
                 upstreams: proxy.upstreams.clone(),
                 proxy: ArcSwap::new(proxy),
                 path_and_query: path_and_query.unwrap_or_else(|| key.uri.clone()),
-                headers: background_headers(headers),
+                headers: background_headers(headers, keyed),
                 header_down,
                 server_name,
             }),
@@ -746,7 +842,8 @@ impl Cache {
             return None;
         }
         let https = ctx.conn.tls;
-        let hash = STORE.hash(https, ctx.hostport(), uri);
+        let also = self.settings.also(ctx, uri);
+        let hash = STORE.hash(https, ctx.hostport(), uri, &also);
         let method = ctx.req.method.clone();
         if method != Method::GET && method != Method::HEAD {
             // A request that may change the resource: what is stored for it is no longer to be
@@ -761,6 +858,7 @@ impl Cache {
                         https,
                         hostport: HostPort::of(&ctx.req),
                         uri: path_and_query,
+                        also,
                     },
                     settings: self.settings.clone(),
                     store: false,
@@ -800,7 +898,7 @@ impl Cache {
         let now = Instant::now();
         let mut forced = asked.no_cache;
         let mut fallback = None;
-        if let Some(entry) = STORE.get(hash, https, ctx.hostport(), uri) {
+        if let Some(entry) = STORE.get(hash, https, ctx.hostport(), uri, &also) {
             let age = entry.age(now);
             if asked.max_age.is_some_and(|max| age.as_secs() > max) {
                 forced = true;
@@ -835,6 +933,7 @@ impl Cache {
                 https,
                 hostport: HostPort::of(&ctx.req),
                 uri: path_and_query,
+                also,
             },
             settings: self.settings.clone(),
             store,
@@ -916,7 +1015,7 @@ impl Miss {
             // its URI goes. A refusal (4xx, 5xx) changed nothing.
             if parts.status.is_success() || parts.status.is_redirection() {
                 let key = &self.key;
-                STORE.remove(key.hash(), key.https(), key.hostport(), key.uri());
+                STORE.remove(key.hash(), key.https(), key.hostport(), key.uri(), key.also());
             }
             return body;
         }
@@ -976,9 +1075,16 @@ impl Miss {
     }
 }
 
-/// Whether a response may be kept, and for how long: from its headers and the request's.
+/// Whether a response may be kept, and for how long: from its headers and the request's (`sent`:
+/// as the upstream got them), without those `ignore_headers` names.
 fn storable(status: StatusCode, headers: &HeaderMap, sent: &HeaderMap, settings: &Settings) -> Option<Freshness> {
-    if status != StatusCode::OK || headers.contains_key(SET_COOKIE) || headers.contains_key(CONTENT_RANGE) {
+    let ignore = settings.ignore;
+    if status != StatusCode::OK || headers.contains_key(CONTENT_RANGE) {
+        return None;
+    }
+    // A cookie set for one client is not for the next (`ignore_headers Set-Cookie`: kept without
+    // the field, `build`).
+    if headers.contains_key(SET_COOKIE) && !ignore.set_cookie {
         return None;
     }
     // Only Accept-Encoding may vary: the encodings are the cache's own.
@@ -988,7 +1094,7 @@ fn storable(status: StatusCode, headers: &HeaderMap, sent: &HeaderMap, settings:
                 .all(|f| f.trim().eq_ignore_ascii_case("accept-encoding") || f.trim().is_empty())
         })
     });
-    if !vary_ok {
+    if !vary_ok && !ignore.vary {
         return None;
     }
     if headers
@@ -1013,18 +1119,40 @@ fn storable(status: StatusCode, headers: &HeaderMap, sent: &HeaderMap, settings:
     {
         return None;
     }
-    let cc = Directives::of(headers);
+    let cc = match ignore.cache_control {
+        true => Directives::default(),
+        false => Directives::of(headers),
+    };
     if cc.no_store || cc.private || cc.no_cache {
         return None;
     }
-    // A response to a request with credentials only when it says it may be shared (RFC 9111 §3.5).
-    if sent.contains_key(AUTHORIZATION) && !(cc.public || cc.s_maxage.is_some() || cc.must_revalidate) {
+    // A response to a request with credentials only when it says it may be shared (RFC 9111 §3.5),
+    // or when each Authorization has an answer of its own (`key { headers Authorization }`).
+    if sent.contains_key(AUTHORIZATION)
+        && !(cc.public || cc.s_maxage.is_some() || cc.must_revalidate)
+        && !settings.keyed(&AUTHORIZATION)
+    {
+        return None;
+    }
+    let expires = headers.get(EXPIRES).filter(|_| !ignore.expires);
+    // An answer that names no lifetime is kept for `ttl` on the cache's own word, and that word
+    // is not given for a request that had a cookie: an application that goes by a session and
+    // says nothing of caching would have one client's page given to the next. Its Cookie as part
+    // of the key (`key { headers Cookie }`) keeps each client's apart; `ignore_headers Cookie`
+    // is the configuration's word that the cookie changes nothing.
+    if cc.s_maxage.is_none()
+        && cc.max_age.is_none()
+        && expires.is_none()
+        && sent.contains_key(COOKIE)
+        && !ignore.cookie
+        && !settings.keyed(&COOKIE)
+    {
         return None;
     }
     let lifetime = match (cc.s_maxage, cc.max_age) {
         (Some(s), _) => Duration::from_secs(s),
         (None, Some(m)) => Duration::from_secs(m),
-        (None, None) => match headers.get(EXPIRES) {
+        (None, None) => match expires {
             Some(expires) => {
                 let date = headers
                     .get(DATE)
@@ -1067,11 +1195,15 @@ fn storable(status: StatusCode, headers: &HeaderMap, sent: &HeaderMap, settings:
 }
 
 /// The request headers background requests send: those of the request that filled the entry,
-/// without its client's address, credentials, cookies, conditions and range.
-fn background_headers(mut headers: HeaderMap) -> HeaderMap {
+/// without its client's address, credentials, cookies, conditions and range. A field that is part
+/// of the key (`keyed`) stays: the answer is that field's, and is asked for again by it.
+fn background_headers(mut headers: HeaderMap, keyed: &[HeaderName]) -> HeaderMap {
+    for name in [AUTHORIZATION, COOKIE] {
+        if !keyed.contains(&name) {
+            headers.remove(name);
+        }
+    }
     for name in [
-        AUTHORIZATION,
-        COOKIE,
         IF_MATCH,
         IF_NONE_MATCH,
         IF_MODIFIED_SINCE,
@@ -1172,7 +1304,7 @@ impl Drop for Tee {
 
 impl Store {
     /// The hash of a key: the host in any ASCII case.
-    fn hash(&self, https: bool, hostport: &str, uri: &str) -> u64 {
+    fn hash(&self, https: bool, hostport: &str, uri: &str, also: &[u8]) -> u64 {
         let mut hasher = self.hasher.build_hasher();
         hasher.write_u8(u8::from(https));
         // The host lowercased on the stack and written at once: a write is a mixing round, one per
@@ -1191,6 +1323,10 @@ impl Store {
         }
         hasher.write_u8(0xff);
         hasher.write(uri.as_bytes());
+        if !also.is_empty() {
+            hasher.write_u8(0xff);
+            hasher.write(also);
+        }
         hasher.finish()
     }
 
@@ -1201,9 +1337,9 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn get(&self, hash: u64, https: bool, hostport: &str, uri: &str) -> Option<Arc<Entry>> {
+    fn get(&self, hash: u64, https: bool, hostport: &str, uri: &str, also: &[u8]) -> Option<Arc<Entry>> {
         let shard = self.shard(hash);
-        let entry = shard.get(&hash).filter(|e| e.key.is(https, hostport, uri))?;
+        let entry = shard.get(&hash).filter(|e| e.key.is(https, hostport, uri, also))?;
         // Written once per round, not on every hit: a store dirties the line for every thread.
         if !entry.touched.load(Ordering::Relaxed) {
             entry.touched.store(true, Ordering::Relaxed);
@@ -1217,14 +1353,14 @@ impl Store {
         let entry = shard.get(&key.hash())?;
         entry
             .key
-            .is(key.https(), key.hostport(), key.uri())
+            .is(key.https(), key.hostport(), key.uri(), key.also())
             .then(|| entry.clone())
     }
 
-    fn remove(&self, hash: u64, https: bool, hostport: &str, uri: &str) {
+    fn remove(&self, hash: u64, https: bool, hostport: &str, uri: &str, also: &[u8]) {
         let removed = {
             let mut shard = self.shard(hash);
-            if shard.get(&hash).is_some_and(|e| e.key.is(https, hostport, uri)) {
+            if shard.get(&hash).is_some_and(|e| e.key.is(https, hostport, uri, also)) {
                 shard.remove(&hash)
             } else {
                 None
@@ -1347,30 +1483,40 @@ impl Store {
     }
 }
 
-/// What the response at `hostport` + `path_and_query` (plain HTTP) counts for in the cache's
-/// memory, when it is stored — for tests and diagnostics.
+/// What the response at `hostport` + `path_and_query` (plain HTTP, asked for as the directive
+/// saw it, no field in its key) counts for in the cache's memory, when it is stored — for tests
+/// and diagnostics.
 pub fn stored_size(hostport: &str, path_and_query: &str) -> Option<usize> {
     STORE
         .get(
-            STORE.hash(false, hostport, path_and_query),
+            STORE.hash(false, hostport, path_and_query, b""),
             false,
             hostport,
             path_and_query,
+            b"",
         )
         .map(|entry| entry.size)
 }
 
-/// Whether the response at `hostport` + `path_and_query` (plain HTTP) is in the cache — for tests
-/// and diagnostics.
+/// Whether that response is in the cache — for tests and diagnostics.
 pub fn is_stored(hostport: &str, path_and_query: &str) -> bool {
+    stored_size(hostport, path_and_query).is_some()
+}
+
+/// How many responses are stored for `hostport` (plain HTTP), whatever their keys hold besides —
+/// for tests and diagnostics.
+pub fn stored_for(hostport: &str) -> usize {
     STORE
-        .get(
-            STORE.hash(false, hostport, path_and_query),
-            false,
-            hostport,
-            path_and_query,
-        )
-        .is_some()
+        .shards
+        .iter()
+        .map(|shard| {
+            let shard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
+            shard
+                .values()
+                .filter(|entry| !entry.key.https && entry.key.hostport.eq_ignore_ascii_case(hostport))
+                .count()
+        })
+        .sum()
 }
 
 impl Entry {
@@ -1506,7 +1652,7 @@ async fn build(pending: Pending, raw: Bytes, known: Option<&Entry>) -> Option<En
     // The entry's own copies of the key's texts and of how to fetch it again, made here and not
     // on the connection's thread.
     let key = key.into_key();
-    let fetch = fetch.into_fetch(&key);
+    let fetch = fetch.into_fetch(&key, &settings.key_headers);
     let cap = settings.max_body();
     let origin = headers
         .get(CONTENT_ENCODING)
@@ -1563,12 +1709,15 @@ async fn build(pending: Pending, raw: Bytes, known: Option<&Entry>) -> Option<En
         headers.remove(name);
     }
     headers.remove(&CACHE_STATUS);
+    // Kept though it set a cookie (`ignore_headers Set-Cookie`): the cookie was its client's.
+    headers.remove(SET_COOKIE);
     let size = identity.len()
         + encoded.iter().flatten().map(|v| v.body.len()).sum::<usize>()
         + header_bytes(&headers)
         + fetch.size()
         + key.hostport.len()
         + key.uri.len()
+        + key.also.len()
         + 512;
     let vary = !offer.is_empty() && !has_vary(&headers, "accept-encoding");
     Some(Entry {
@@ -1731,6 +1880,12 @@ async fn revalidate(entry: Arc<Entry>) {
                 for value in parts.headers.get_all(name) {
                     merged.append(name.clone(), value.clone());
                 }
+            }
+            // Asked without a client; a cookie it sets all the same is nobody's to be given.
+            let cookie = merged.remove(SET_COOKIE);
+            if cookie.is_some() && !entry.settings.ignore.set_cookie {
+                STORE.evict(&entry);
+                return;
             }
             let Some(freshness) = storable(entry.status, &merged, &fetch.headers, &entry.settings) else {
                 STORE.evict(&entry);
@@ -2002,6 +2157,142 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_with_no_lifetime_of_its_own_is_not_kept_for_a_request_with_a_cookie() {
+        let settings = Settings::default();
+        let cookie = headers(&[("cookie", "session=1")]);
+        let none = HeaderMap::new();
+        let kept = |answer: &[(&'static str, &str)], sent: &HeaderMap, settings: &Settings| {
+            storable(StatusCode::OK, &headers(answer), sent, settings).is_some()
+        };
+        // Nothing said of caching: the ttl is the cache's own word, not given for a cookie.
+        assert!(kept(&[], &none, &settings));
+        assert!(!kept(&[], &cookie, &settings));
+        assert!(!kept(&[("cache-control", "public")], &cookie, &settings));
+        assert!(!kept(&[("etag", "\"a\"")], &cookie, &settings));
+        // The answer names its lifetime: the application's word that it may be shared.
+        assert!(kept(&[("cache-control", "max-age=60")], &cookie, &settings));
+        assert!(kept(&[("cache-control", "s-maxage=60")], &cookie, &settings));
+        assert!(kept(
+            &[("expires", "Thu, 01 Jan 2099 00:00:00 GMT")],
+            &cookie,
+            &settings
+        ));
+        // The configuration's word: the cookie changes nothing here.
+        let mut ignored = Settings::default();
+        assert!(ignored.ignore.set("Cookie"));
+        assert!(kept(&[], &cookie, &ignored));
+        // Or an answer for each cookie.
+        let keyed = Settings {
+            key_headers: vec![COOKIE],
+            ..Settings::default()
+        };
+        assert!(kept(&[], &cookie, &keyed));
+        // With Authorization in the key, an answer need not say that it may be shared.
+        let auth = headers(&[("authorization", "Bearer x")]);
+        assert!(!kept(&[("cache-control", "max-age=60")], &auth, &keyed));
+        let by_token = Settings {
+            key_headers: vec![AUTHORIZATION],
+            ..Settings::default()
+        };
+        assert!(kept(&[("cache-control", "max-age=60")], &auth, &by_token));
+    }
+
+    #[test]
+    fn ignored_headers_keep_nothing_out() {
+        let none = HeaderMap::new();
+        let with = |names: &[&str]| {
+            let mut settings = Settings::default();
+            for name in names {
+                assert!(settings.ignore.set(name), "{name}");
+            }
+            settings
+        };
+        let fresh = |answer: &[(&'static str, &str)], settings: &Settings| {
+            storable(StatusCode::OK, &headers(answer), &none, settings).map(|f| f.fresh)
+        };
+        let ttl = Some(Duration::from_secs(120));
+        assert!(!Settings::default().ignore.set("Content-Type"));
+        assert!(!Settings::default().ignore.set("Authorization"));
+        // Each name lets in what it kept out, and nothing else.
+        let cookie = [("set-cookie", "a=1"), ("cache-control", "max-age=60")];
+        assert_eq!(fresh(&cookie, &with(&[])), None);
+        assert_eq!(fresh(&cookie, &with(&["Vary"])), None);
+        assert_eq!(fresh(&cookie, &with(&["set-cookie"])), Some(Duration::from_secs(60)));
+        for directive in ["private", "no-store", "no-cache", "max-age=0", "private, max-age=600"] {
+            let answer = [("cache-control", directive)];
+            assert_eq!(fresh(&answer, &with(&["Expires"])), None, "{directive}");
+            assert_eq!(fresh(&answer, &with(&["Cache-Control"])), ttl, "{directive}");
+        }
+        // Without its Cache-Control an answer's lifetime is its Expires, and without that the ttl.
+        let dated = [
+            ("cache-control", "max-age=60"),
+            ("date", "Thu, 01 Jan 2026 00:00:00 GMT"),
+            ("expires", "Thu, 01 Jan 2026 00:00:10 GMT"),
+        ];
+        assert_eq!(fresh(&dated, &with(&[])), Some(Duration::from_secs(60)));
+        assert_eq!(fresh(&dated, &with(&["Cache-Control"])), Some(Duration::from_secs(10)));
+        assert_eq!(fresh(&dated, &with(&["Cache-Control", "Expires"])), ttl);
+        assert_eq!(fresh(&[("vary", "Cookie")], &with(&[])), None);
+        assert_eq!(fresh(&[("vary", "Cookie")], &with(&["Vary"])), ttl);
+        assert_eq!(fresh(&[("vary", "*")], &with(&["Vary"])), ttl);
+    }
+
+    fn asking(uri: &str, fields: &[(&'static str, &str)]) -> Ctx {
+        let conn = Arc::new(crate::handler::ConnInfo {
+            remote: "127.0.0.1:5000".parse().unwrap(),
+            tls: false,
+            trusted: false,
+            sni: None,
+            ja4: None,
+        });
+        let mut request = http::Request::get(uri);
+        for (name, value) in fields {
+            request = request.header(*name, *value);
+        }
+        let (parts, body) = request.body(crate::body::empty()).unwrap().into_parts();
+        Ctx::new(conn, parts, body, "127.0.0.1".parse().unwrap())
+    }
+
+    #[test]
+    fn the_key_holds_the_uri_asked_for_and_the_fields_named() {
+        let settings = Settings::default();
+        let mut ctx = asking("/a/x?q=1", &[("cookie", "lang=lv"), ("cookie", "b=2")]);
+        assert!(settings.also(&ctx, "/a/x?q=1").is_empty(), "as asked: nothing more");
+        // `handle_path /a/*` took the prefix off before the directive: `/b/x?q=1` is another.
+        ctx.req.uri = "/x?q=1".parse().unwrap();
+        assert_eq!(&*settings.also(&ctx, "/x?q=1"), b"/a/x?q=1");
+        let keyed = Settings {
+            key_headers: vec![COOKIE, ACCEPT],
+            ..Settings::default()
+        };
+        assert_eq!(&*keyed.also(&ctx, "/x?q=1"), b"/a/x?q=1\ncookie\rlang=lv\rb=2\naccept");
+        ctx.req.uri = "/a/x?q=1".parse().unwrap();
+        assert_eq!(&*keyed.also(&ctx, "/a/x?q=1"), b"\ncookie\rlang=lv\rb=2\naccept");
+        // A field that is not sent and one sent empty are two requests.
+        let empty = asking("/a/x?q=1", &[("accept", "")]);
+        assert_eq!(&*keyed.also(&empty, "/a/x?q=1"), b"\ncookie\naccept\r");
+    }
+
+    #[test]
+    fn a_background_request_keeps_the_fields_of_the_key() {
+        let sent = headers(&[
+            ("cookie", "session=1"),
+            ("authorization", "Bearer x"),
+            ("if-none-match", "\"a\""),
+            ("x-forwarded-for", "192.0.2.1"),
+            ("accept", "text/html"),
+        ]);
+        let plain = background_headers(sent.clone(), &[]);
+        assert_eq!(plain.len(), 1);
+        assert!(plain.contains_key(ACCEPT));
+        // The answer is that cookie's: asked for again by it, and by nothing else of the client.
+        let keyed = background_headers(sent, &[COOKIE]);
+        assert_eq!(keyed.len(), 2);
+        assert_eq!(keyed.get(COOKIE).unwrap(), "session=1");
+        assert!(!keyed.contains_key(AUTHORIZATION));
+    }
+
+    #[test]
     fn directives_are_read_in_any_case_without_a_copy() {
         let d = Directives::of(&headers(&[
             ("cache-control", "No-Store, MAX-AGE=\"5\" , Public"),
@@ -2053,28 +2344,44 @@ mod tests {
             budget: Mutex::new(Budget::new()),
         };
         assert_eq!(
-            store.hash(false, "Example.COM:8080", "/a"),
-            store.hash(false, "example.com:8080", "/a")
+            store.hash(false, "Example.COM:8080", "/a", b""),
+            store.hash(false, "example.com:8080", "/a", b"")
         );
         assert_ne!(
-            store.hash(false, "example.com", "/a"),
-            store.hash(false, "example.org", "/a")
+            store.hash(false, "example.com", "/a", b""),
+            store.hash(false, "example.org", "/a", b"")
         );
         assert_ne!(
-            store.hash(false, "example.com", "/a"),
-            store.hash(true, "example.com", "/a")
+            store.hash(false, "example.com", "/a", b""),
+            store.hash(true, "example.com", "/a", b"")
         );
         assert_ne!(
-            store.hash(false, "example.com", "/a"),
-            store.hash(false, "example.com", "/b")
+            store.hash(false, "example.com", "/a", b""),
+            store.hash(false, "example.com", "/b", b"")
         );
         // Past the stack buffer: the same host still hashes alike, in either case.
         let long = "a".repeat(300);
         assert_eq!(
-            store.hash(false, &long, "/"),
-            store.hash(false, &long.to_ascii_uppercase(), "/")
+            store.hash(false, &long, "/", b""),
+            store.hash(false, &long.to_ascii_uppercase(), "/", b"")
         );
-        assert_ne!(store.hash(false, &long, "/"), store.hash(false, &long[1..], "/"));
+        assert_ne!(
+            store.hash(false, &long, "/", b""),
+            store.hash(false, &long[1..], "/", b"")
+        );
+        // What else is in the key: another hash, and none of it is the URI's end.
+        assert_ne!(
+            store.hash(false, "example.com", "/x", b""),
+            store.hash(false, "example.com", "/x", b"/a/x")
+        );
+        assert_ne!(
+            store.hash(false, "example.com", "/x", b"/a/x"),
+            store.hash(false, "example.com", "/x", b"/b/x")
+        );
+        assert_ne!(
+            store.hash(false, "example.com", "/x/a", b""),
+            store.hash(false, "example.com", "/x", b"/a")
+        );
     }
 
     #[test]
@@ -2091,16 +2398,22 @@ mod tests {
             https: false,
             hostport: HostPort::of(&parts),
             uri: parts.uri.path_and_query().cloned(),
+            also: Box::from(&b"/site/p?q=1"[..]),
         };
         assert_eq!(asked.hostport(), "Example.com");
         assert_eq!(asked.uri(), "/p?q=1");
+        assert_eq!(asked.also(), b"/site/p?q=1");
         // The entry's key: the same texts, its own.
         let key = asked.into_key();
         assert_eq!((key.hash, &*key.hostport, &*key.uri), (7, "Example.com", "/p?q=1"));
-        assert!(key.is(false, "example.com", "/p?q=1"));
-        assert!(!key.is(true, "example.com", "/p?q=1"));
-        assert!(!key.is(false, "example.com", "/p"));
+        assert!(key.is(false, "example.com", "/p?q=1", b"/site/p?q=1"));
+        assert!(!key.is(true, "example.com", "/p?q=1", b"/site/p?q=1"));
+        assert!(!key.is(false, "example.com", "/p", b"/site/p?q=1"));
+        // The same URI at the directive, asked for as another: not this entry's.
+        assert!(!key.is(false, "example.com", "/p?q=1", b""));
+        assert!(!key.is(false, "example.com", "/p?q=1", b"/other/p?q=1"));
         let known = Keyed::Known(key.clone());
+        assert_eq!(known.also(), b"/site/p?q=1");
         assert_eq!((known.hostport(), known.uri()), ("Example.com", "/p?q=1"));
         assert_eq!(known.into_key().uri, key.uri);
         // An absolute-form URI names the host itself; no URI (`None`) is `/`.
@@ -2112,6 +2425,7 @@ mod tests {
             https: true,
             hostport: HostPort::of(&parts),
             uri: parts.uri.path_and_query().cloned(),
+            also: Box::default(),
         };
         assert_eq!(root.uri(), "/");
         parts.headers.remove(HOST);

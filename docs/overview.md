@@ -10,7 +10,7 @@ goes on as if the step were not there. The table at the end lists where each fea
 ```mermaid
 flowchart TD
     accept["accept: a listening socket per worker (SO_REUSEPORT)<br/>or a QUIC endpoint on the same port (UDP)"]
-    admit{"WEB_MAX_CONNECTIONS<br/>WEB_MAX_CONNECTIONS_PER_IP"}
+    admit{"WEB_MAX_CONNECTIONS<br/>WEB_MAX_CONNECTIONS_PER_IP<br/>WEB_MAX_NEW_CONNECTIONS_PER_IP"}
     refused["closed at once"]
     tls{"TLS?"}
     hello["ClientHello: certificate for the SNI name<br/>exact host, then wildcard, then any host;<br/>of a site's certificates the first the client can verify"]
@@ -19,7 +19,7 @@ flowchart TD
     compress["certificate chain compressed<br/>(RFC 8879, when offered)"]
     alpn["ALPN: h2 or http/1.1;<br/>h3 over QUIC (0-RTT for safe methods)"]
     plain["plain HTTP: HTTP/1.1, h2c on request"]
-    serve["hyper / h3 serve the connection<br/>timeouts: read_header, idle; WEB_STALL_TIMEOUT"]
+    serve["hyper / h3 serve the connection<br/>timeouts: read_header, read_body, write, idle; WEB_STALL_TIMEOUT"]
     request(["each request: handle()"])
 
     accept --> admit

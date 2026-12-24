@@ -4,7 +4,8 @@
 //!   global options  auto_https off|disable_redirects|disable_certs, admin off, http_port, https_port,
 //!                   grace_period, debug, order, servers { trusted_proxies static …,
 //!                   trusted_proxies_strict, client_ip_headers, protocols, strict_sni_host,
-//!                   timeouts { read_header, idle }, max_header_size }
+//!                   timeouts { read_header, read_body, read_body_idle, write, write_idle, idle },
+//!                   max_header_size }
 //!   site            addresses (`:port`, `host`, `host:port`, `http://…`, `https://…`), tls <cert> <key>
 //!                   (repeatable: e.g. an ECDSA and an RSA certificate, chosen per client), log,
 //!                   handle_errors [<status codes>]
@@ -141,15 +142,35 @@ pub struct Limits {
     /// Open connections, TCP and QUIC together; 0: no limit.
     pub max_connections: usize,
     /// Open connections per client address (an IPv6 /64 is one); trusted proxies are exempt, many
-    /// clients come through them. 0: no limit.
+    /// clients come through them. 0: no limit. Past half of `max_connections` an address may
+    /// hold less: this, scaled by what is left of the other half (src/guard.rs `Admission`).
     pub max_per_ip: usize,
+    /// New connections an address may make in one second (WEB_MAX_NEW_CONNECTIONS_PER_IP);
+    /// trusted proxies are exempt. 0: no limit.
+    pub max_new_per_ip: usize,
     /// The request headers must arrive within this — on a new connection, the first request's.
     pub read_header: Duration,
     /// With no request in progress for this long, a connection is closed gracefully.
     pub idle: Duration,
     /// A response the client does not take (the socket accepts nothing) for this long: the
-    /// connection is cut.
+    /// connection is cut; and a request body with nothing of it for this long ends its request.
+    /// WEB_STALL_TIMEOUT; the Caddyfile's `write_idle` and `read_body_idle` each say otherwise
+    /// for theirs.
     pub stall: Duration,
+    /// `timeouts { write_idle }`; `None`: `stall`.
+    pub write_idle: Option<Duration>,
+    /// `timeouts { read_body_idle }`; `None`: `stall`.
+    pub read_body_idle: Option<Duration>,
+    /// The second value of `write_idle` and of `read_body_idle`: the bytes a second a client
+    /// must take of a response, or send of a request body, on average from its start — it is
+    /// allowed the idle time and the time what has gone takes at this rate. 0: no such rate.
+    pub write_rate: u64,
+    pub read_body_rate: u64,
+    /// `timeouts { read_body }`: a request body whole within this of its head; `None`: no limit.
+    pub read_body: Option<Duration>,
+    /// `timeouts { write }`: a response written within this of its request's head; `None`: no
+    /// limit.
+    pub write: Option<Duration>,
     /// A graceful close (GOAWAY) that has not finished after this: the connection is cut.
     pub grace: Duration,
     /// HTTP/3: the largest frame other than DATA, i.e. a request's encoded headers.
@@ -161,15 +182,88 @@ pub struct Limits {
     pub tcp_congestion: Option<&'static str>,
 }
 
+/// How a request body, or a response, must move (`Limits`; kept by src/guard.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// The longest wait for its client with nothing moving.
+    pub idle: Duration,
+    /// The bytes a second its client must keep up, on average from its start; 0: no such rate.
+    pub rate: u64,
+    /// The time it has whole, from its request's head.
+    pub whole: Option<Duration>,
+}
+
+impl Pace {
+    /// How long its client may have been waited for in all once `moved` bytes have moved: the
+    /// idle time, and the time those bytes take at the least rate (Caddy's rule). `None` with no
+    /// least rate.
+    pub fn allowed(&self, moved: u64) -> Option<Duration> {
+        (self.rate > 0).then(|| {
+            let at_rate = u128::from(moved) * 1000 / u128::from(self.rate);
+            self.idle
+                .saturating_add(Duration::from_millis(u64::try_from(at_rate).unwrap_or(u64::MAX)))
+        })
+    }
+}
+
+impl Limits {
+    /// How long a response may wait for its client to take more of it.
+    pub fn write_stall(&self) -> Duration {
+        self.write_idle.unwrap_or(self.stall)
+    }
+
+    /// How a response must move.
+    pub fn write_pace(&self) -> Pace {
+        Pace {
+            idle: self.write_stall(),
+            rate: self.write_rate,
+            whole: self.write,
+        }
+    }
+
+    /// How a request body must move.
+    pub fn body_pace(&self) -> Pace {
+        Pace {
+            idle: self.read_body_idle.unwrap_or(self.stall),
+            rate: self.read_body_rate,
+            whole: self.read_body,
+        }
+    }
+
+    /// The limits of a port, by what `servers { timeouts, max_header_size }` says of it.
+    fn of(opts: &ServerOpts) -> Limits {
+        let default = Limits::default();
+        Limits {
+            read_header: opts.read_header.unwrap_or(default.read_header),
+            idle: opts.idle.unwrap_or(default.idle),
+            max_header: opts.max_header.unwrap_or(default.max_header),
+            read_body: opts.read_body,
+            write: opts.write,
+            read_body_idle: opts.read_body_idle.map(|(idle, _)| idle),
+            read_body_rate: opts.read_body_idle.map_or(0, |(_, rate)| rate),
+            write_idle: opts.write_idle.map(|(idle, _)| idle),
+            write_rate: opts.write_idle.map_or(0, |(_, rate)| rate),
+            ..default
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_connections: 16_384,
             max_per_ip: 256,
+            max_new_per_ip: 0,
             read_header: Duration::from_secs(30),
             // Caddy's default.
             idle: Duration::from_secs(300),
             stall: Duration::from_secs(30),
+            write_idle: None,
+            read_body_idle: None,
+            write_rate: 0,
+            read_body_rate: 0,
+            read_body: None,
+            write: None,
             grace: Duration::from_secs(10),
             h3_frame: 64 * 1024,
             // Caddy's default since 2.11.6, and HTTP/2's in hyper.
@@ -310,6 +404,11 @@ struct ServerOpts {
     read_header: Option<Duration>,
     idle: Option<Duration>,
     max_header: Option<usize>,
+    read_body: Option<Duration>,
+    write: Option<Duration>,
+    /// With the least rate, in bytes a second (0: none).
+    read_body_idle: Option<(Duration, u64)>,
+    write_idle: Option<(Duration, u64)>,
 }
 
 struct Globals {
@@ -630,12 +729,7 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                         .client_ip_headers
                         .clone()
                         .unwrap_or_else(|| vec![HeaderName::from_static("x-forwarded-for")]),
-                    limits: Limits {
-                        read_header: opts.read_header.unwrap_or(Limits::default().read_header),
-                        idle: opts.idle.unwrap_or(Limits::default().idle),
-                        max_header: opts.max_header.unwrap_or(Limits::default().max_header),
-                        ..Limits::default()
-                    },
+                    limits: Limits::of(&opts),
                     per_core: cfg!(unix),
                     workers: None,
                     reload: ReloadMode::default(),
@@ -763,12 +857,7 @@ pub fn compile(file: &Caddyfile, loader: &mut Loader, client: HttpClient) -> Res
                             .client_ip_headers
                             .clone()
                             .unwrap_or_else(|| vec![HeaderName::from_static("x-forwarded-for")]),
-                        limits: Limits {
-                            read_header: opts.read_header.unwrap_or(Limits::default().read_header),
-                            idle: opts.idle.unwrap_or(Limits::default().idle),
-                            max_header: opts.max_header.unwrap_or(Limits::default().max_header),
-                            ..Limits::default()
-                        },
+                        limits: Limits::of(&opts),
                         per_core: cfg!(unix),
                         workers: None,
                         reload: ReloadMode::default(),
@@ -842,6 +931,18 @@ fn server_opts(globals: &Globals, port: u16) -> ServerOpts {
         }
         if opts.max_header.is_some() {
             out.max_header = opts.max_header;
+        }
+        if opts.read_body.is_some() {
+            out.read_body = opts.read_body;
+        }
+        if opts.write.is_some() {
+            out.write = opts.write;
+        }
+        if opts.read_body_idle.is_some() {
+            out.read_body_idle = opts.read_body_idle;
+        }
+        if opts.write_idle.is_some() {
+            out.write_idle = opts.write_idle;
         }
     }
     out
@@ -1051,21 +1152,67 @@ fn parse_server_opts(line: &Line) -> Result<ServerOpts> {
             }
             "timeouts" => {
                 for t in sub.block.as_deref().unwrap_or(&[]) {
-                    match t.name() {
-                        "read_header" | "idle" => {
+                    let name = t.name();
+                    match name {
+                        "read_header" | "idle" | "read_body" | "write" => {
                             let value = parse_duration(&one_arg(t)?).map_err(|e| at_err(&t.at, e))?;
                             if value.is_zero() {
-                                bail!(at_err(&t.at, format!("timeouts: {} must be more than 0", t.name())));
+                                bail!(at_err(&t.at, format!("timeouts: {name} must be more than 0")));
                             }
-                            if t.name() == "idle" {
-                                opts.idle = Some(value);
+                            match name {
+                                "idle" => opts.idle = Some(value),
+                                "read_header" => opts.read_header = Some(value),
+                                "read_body" => opts.read_body = Some(value),
+                                _ => opts.write = Some(value),
+                            }
+                        }
+                        // `<duration> [<min_rate>]`, as Caddy's: how long a request body, or a
+                        // response, may stand still, and the bytes a second it must keep up.
+                        "read_body_idle" | "write_idle" => {
+                            let (idle, rate) = match &t.tokens[1..] {
+                                [idle] if t.block.is_none() => (idle, None),
+                                [idle, rate] if t.block.is_none() => (idle, Some(rate)),
+                                _ => bail!(at_err(&t.at, format!("timeouts: `{name} <duration> [<min_rate>]`"))),
+                            };
+                            let value = parse_duration(&idle.text).map_err(|e| token_err(idle, e))?;
+                            if value.is_zero() {
+                                // Caddy turns it off with a negative value.
+                                bail!(token_err(
+                                    idle,
+                                    format!("timeouts: {name} must be more than 0 (it is not turned off here)")
+                                ));
+                            }
+                            let rate = match rate {
+                                Some(rate) => {
+                                    crate::parse_size(&rate.text)
+                                        .filter(|bytes| *bytes > 0)
+                                        .ok_or_else(|| {
+                                            token_err(
+                                                rate,
+                                                format!("timeouts: {name}: the least rate is bytes a second, like 500"),
+                                            )
+                                        })?
+                                }
+                                None => 0,
+                            };
+                            if name == "write_idle" {
+                                opts.write_idle = Some((value, rate));
                             } else {
-                                opts.read_header = Some(value);
+                                opts.read_body_idle = Some((value, rate));
                             }
+                        }
+                        // Go's writes are cut into chunks for `write_idle` to count between them;
+                        // here it counts the bytes the socket takes, whatever the write.
+                        "write_max_chunk" => {
+                            crate::parse_size(&one_arg(t)?)
+                                .filter(|bytes| *bytes > 0)
+                                .ok_or_else(|| at_err(&t.at, "timeouts: write_max_chunk is a size, like 64KiB"))?;
                         }
                         other => bail!(at_err(
                             &t.at,
-                            format!("timeouts: unsupported option {other:?} (only read_header and idle)")
+                            format!(
+                                "timeouts: unsupported option {other:?} (read_header, read_body, read_body_idle, write, write_idle, write_max_chunk and idle)"
+                            )
                         )),
                     }
                 }
@@ -3362,9 +3509,48 @@ fn parse_cache_options(block: &[Line], settings: &mut crate::cache::Settings) ->
                     "bypass_request" => true,
                     _ => bail!(at_err(
                         &sub.at,
-                        "cache: `mode strict` (RFC 9111 for requests and responses) or `mode bypass_request` (the requests' Cache-Control is not read); what a response says is always gone by"
+                        "cache: `mode strict` (RFC 9111 for requests and responses) or `mode bypass_request` (the requests' Cache-Control is not read); what a response says is gone by unless `ignore_headers` names it"
                     )),
                 };
+            }
+            // nginx's `proxy_ignore_headers`: what the cache does not go by.
+            "ignore_headers" => {
+                if args.is_empty() || sub.block.is_some() {
+                    bail!(at_err(&sub.at, "cache: `ignore_headers <field>...`"));
+                }
+                for name in args {
+                    if !settings.ignore.set(&name.text) {
+                        bail!(token_err(
+                            name,
+                            "cache: ignore_headers takes Set-Cookie, Cache-Control, Expires and Vary (of a response) and Cookie (of a request)"
+                        ));
+                    }
+                }
+            }
+            // The plugin's `key`: of what makes its key, the request fields added to it.
+            "key" => {
+                if !args.is_empty() {
+                    bail!(at_err(&sub.at, "cache: `key { headers <field>... }`"));
+                }
+                for item in sub.block.as_deref().unwrap_or(&[]) {
+                    match (item.name(), &item.tokens[1..]) {
+                        ("headers", names) if !names.is_empty() && item.block.is_none() => {
+                            for name in names {
+                                let field = HeaderName::from_bytes(name.text.as_bytes())
+                                    .map_err(|_| token_err(name, "cache: key: not a header name"))?;
+                                if !settings.key_headers.contains(&field) {
+                                    settings.key_headers.push(field);
+                                }
+                            }
+                        }
+                        // The key is in no `Cache-Status` here.
+                        ("hide", []) => {}
+                        _ => bail!(at_err(
+                            &item.at,
+                            "cache: key: only `headers <field>...` (the values of those request fields are part of the key) and `hide`"
+                        )),
+                    }
+                }
             }
             "badger" | "etcd" | "nuts" | "olric" | "otter" | "redis" | "simplefs" | "storers" => bail!(at_err(
                 &sub.at,

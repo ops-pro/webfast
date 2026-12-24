@@ -244,7 +244,8 @@ The listening sockets are tuned (Linux; an option the system refuses stays at it
 warning at startup): BBR congestion control (`WEB_TCP_CONGESTION`), `TCP_NOTSENT_LOWAT` 16 KiB (so
 HTTP/2 can send an urgent stream before a long one), `TCP_DEFER_ACCEPT`, `TCP_USER_TIMEOUT` =
 `WEB_STALL_TIMEOUT` and keepalive probes (dead peers are dropped by the kernel), a listen backlog
-of 4096, and 4 MiB UDP buffers for HTTP/3. For all of them to take effect:
+of 4096, and 4 MiB UDP buffers for HTTP/3. With `timeouts { write_idle }` the kernel's timeout is
+that. For all of them to take effect:
 
 ```bash
 # BBR: the module, and allowed for unprivileged containers (or made the host's default)
@@ -258,6 +259,16 @@ sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
 Per container (Docker `--sysctl` or compose `sysctls:`): `net.ipv4.tcp_slow_start_after_idle=0` (a
 keep-alive connection keeps its congestion window across pauses, so the next page does not start
 slowly) and `net.core.somaxconn=4096`.
+
+Open files. Every connection is a file to the kernel, and so is its request at an upstream; a
+process that has reached its limit of them (`RLIMIT_NOFILE`) fails every `accept`, for all clients
+alike, long before `WEB_MAX_CONNECTIONS` refuses the one too many. The limit has two values: the
+soft one, 1024 under systemd and in most shells, and the hard one the process may raise it to
+(524 288 under systemd, about a million in Docker). At startup the server raises the soft value
+to the hard one (Linux; Go's runtime does the same for Caddy), and warns when that is still less
+than two files for each connection of `WEB_MAX_CONNECTIONS` on each port and 256 besides — 65 792
+with the defaults and two ports. Then raise the hard limit (`LimitNOFILE=` in the unit, `--ulimit
+nofile=` or compose `ulimits:` for a container) or lower `WEB_MAX_CONNECTIONS`.
 
 Restarts without a gap: the listening sockets use SO_REUSEPORT, so a new process can bind the port
 while the old one drains its connections.
@@ -402,12 +413,17 @@ What keeps one client from holding the server:
 | Scanners, probes, injection payloads, bad uploads     | the request filter of [webfast-modules](https://github.com/ops-pro/webfast-modules), when the binary is built with it: refused before the routes (403, 404 or the connection closed), a client that keeps at it banned for a while |
 | One client holding the application with slow requests | `WEB_MAX_UPSTREAM_REQUESTS_PER_IP` (256; behind a trusted proxy, per client it names): more requests at the upstreams at once are refused with 429                |
 | Many connections (one address, or many)               | `WEB_MAX_CONNECTIONS_PER_IP` (256; an IPv6 /64 is one address; trusted proxies exempt) and `WEB_MAX_CONNECTIONS` (16 384), TCP and QUIC together: refused at once |
-| Slowloris: headers sent byte by byte                  | `timeouts { read_header }` (30 s) for the whole header block, counted from the connection's start and, on HTTP/1.1, from the end of each response for the next request's; the TLS handshake gets 10 s |
+| A port filled by a few addresses                      | past half of `WEB_MAX_CONNECTIONS` an address may hold less than its 256: that, scaled by what is left of the other half, and 4 at least while a place is free. Those that hold the most are refused first: 64 addresses at their limit stop at two thirds of the port, nine places of ten take 288 addresses, the last one 4096. Nothing to set; a per-address limit of 0, or of half the port and more, is left as it is |
+| Connections made and dropped in a loop                | `WEB_MAX_NEW_CONNECTIONS_PER_IP` (off; `20`, say): so many new connections of an address in one second, TCP and QUIC, the rest refused before the TLS handshake. Off by default, as everywhere: many clients behind one address (an office, a carrier's NAT) and a load test from one machine make connections fast too |
+| More connections than the process may have files      | the soft limit of open files (`RLIMIT_NOFILE`) is raised to the hard one at startup (Linux), and a warning says when that is under two files for each connection of `WEB_MAX_CONNECTIONS` on each port (The host) |
+| Slowloris: headers sent byte by byte                  | `timeouts { read_header }` (30 s) for the whole header block, counted from the connection's start and, on HTTP/1.1, from the end of each response for the next request's; the TLS handshake gets 10 s, over TCP and over QUIC |
 | Connections opened and left silent                    | every protocol must send its first request within `read_header` of the connection's start                                                                         |
 | Idle keep-alive connections                           | `timeouts { idle }` (5 min, Caddy's default) with no request in progress: graceful close (GOAWAY); one that has not finished 10 s later is cut. On HTTP/1.1 the shorter of `idle` and `read_header` applies between requests (the next head is due within `read_header`) |
-| Slow reader: a response the client stops taking       | `WEB_STALL_TIMEOUT` (30 s) with the socket accepting nothing (HTTP/3: the stream) cuts the connection; a slow but moving download is fine                         |
+| Slow reader: a response the client stops taking       | `WEB_STALL_TIMEOUT` (30 s; `timeouts { write_idle }`) with the socket accepting nothing (HTTP/3: the stream) cuts the connection; a slow but moving download is fine |
+| Slow reader: a response taken a little at a time      | off by default, as in Caddy: `timeouts { write_idle <duration> <min_rate> }` is the least rate a client must keep (the waits for it together: the duration and the time its bytes take at that rate), `timeouts { write }` the time a response has whole. Past either the connection is cut (HTTP/1.1) or the stream reset (docs/configuration.md, Timeouts) |
 | HTTP/2 slow read: a stream the client gives no window | flow control stops the response while the socket stays free, so the stream's own bytes are the measure: none of them gone out for `WEB_STALL_TIMEOUT` with a frame waiting, and the stream is reset (CANCEL), its request to the upstream let go; the connection and its other streams go on |
-| Slow sender: a request body the client stops sending  | `WEB_STALL_TIMEOUT` with no body data arriving ends the body; the proxy answers 408 and the upstream connection is freed                                          |
+| Slow sender: a request body the client stops sending  | `WEB_STALL_TIMEOUT` (`timeouts { read_body_idle }`) with no body data arriving ends the body; the proxy answers 408 and the upstream connection is freed          |
+| Slow sender: a request body that trickles             | off by default, as in Caddy: `timeouts { read_body_idle <duration> <min_rate> }` and `timeouts { read_body }`, the same two measures for a body; 408                |
 | Large request bodies                                  | `request_body { max_size }` (as Caddy's): a Content-Length over it gets 413 before the upstream is called; a body that grows past it ends there, 413              |
 | A Host that names no host (`..`, `a/b`, `user@x`)     | 400 before the routes, the connection closed (HTTP/1.1); also two Hosts, or a Host and an `:authority` (or absolute target) for different hosts — the authority is the one used |
 | A connection opened for one site, asking another      | TLS: a Host served with another certificate than the connection's gets 421 (`strict_sni_host`)                                                                    |

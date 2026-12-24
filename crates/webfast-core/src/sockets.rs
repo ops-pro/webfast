@@ -57,7 +57,10 @@ pub fn tcp_listener(address: SocketAddr, limits: &Limits) -> std::io::Result<(to
     #[cfg(target_os = "linux")]
     {
         note("TCP_NOTSENT_LOWAT", socket.set_tcp_notsent_lowat(NOTSENT_LOWAT));
-        note("TCP_USER_TIMEOUT", socket.set_tcp_user_timeout(Some(limits.stall)));
+        note(
+            "TCP_USER_TIMEOUT",
+            socket.set_tcp_user_timeout(Some(limits.write_stall())),
+        );
         note("TCP_DEFER_ACCEPT", defer_accept(&socket, limits.read_header));
         if let Some(name) = limits.tcp_congestion {
             note(

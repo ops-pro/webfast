@@ -653,6 +653,32 @@ async fn an_upstream_takes_no_more_tunnels_than_its_request_count() {
     running.shutdown(Duration::from_secs(1)).await;
 }
 
+/// A port whose responses have 400 ms whole, and a least rate nobody keeps.
+fn hurried(mut config: webfast_core::config::Config) -> webfast_core::config::Config {
+    let limits = &mut config.servers[0].limits;
+    limits.write = Some(Duration::from_millis(400));
+    limits.write_rate = 1 << 30;
+    limits.read_body = Some(Duration::from_millis(400));
+    limits.read_body_rate = 1 << 30;
+    config
+}
+
+/// `timeouts { write, read_body }` and the least rates are for responses and request bodies: a
+/// tunnel is neither, however long it lasts and however little it carries.
+#[tokio::test]
+async fn a_tunnel_is_under_none_of_the_timeouts_of_a_response() {
+    let running = server::start(hurried(load(&caddyfile(upstream().await))))
+        .await
+        .unwrap();
+    let port = running.bound[0].1.port();
+    let (line, _, mut stream, _) = handshake(port, "/ws/chat").await;
+    assert_eq!(line, "HTTP/1.1 101 Switching Protocols");
+    echoed(&mut stream, b"\x81\x05hello").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    echoed(&mut stream, b"\x81\x05again").await;
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
 mod over_http2 {
     use super::*;
     use bytes::Bytes;
@@ -688,6 +714,30 @@ mod over_http2 {
         let response = sender.send_request(request).await.unwrap();
         let status = response.status();
         (status, response.into_body().collect().await.unwrap().to_bytes())
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_on_a_stream_is_under_none_of_the_timeouts_of_a_response() {
+        let config = hurried(load(&h2c(&caddyfile(upstream().await))));
+        let running = server::start(config).await.unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", running.bound[0].1.port()))
+            .await
+            .unwrap();
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+        let connection = tokio::spawn(connection);
+        assert_eq!(get(&mut sender, "/plain").await.0, StatusCode::OK);
+        let response = connect(&mut sender, "/ws/chat", "websocket").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut tunnel = TokioIo::new(hyper::upgrade::on(response).await.unwrap());
+        echoed(&mut tunnel, &client_frame(b"hello")).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        echoed(&mut tunnel, &client_frame(b"again")).await;
+        assert_eq!(get(&mut sender, "/plain").await.0, StatusCode::OK);
+        drop((tunnel, sender));
+        running.shutdown(Duration::from_secs(1)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), connection).await;
     }
 
     #[tokio::test]
@@ -1096,6 +1146,27 @@ mod http3 {
         echoed(&mut tunnel, &client_frame(b"before")).await;
         tokio::time::sleep(Duration::from_secs(33)).await;
         echoed(&mut tunnel, &client_frame(b"after")).await;
+        drop((tunnel, sender));
+        running.shutdown(Duration::from_secs(1)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), drive).await;
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_on_a_stream_is_under_none_of_the_timeouts_of_a_response() {
+        let (running, port, mut sender, drive, _dir) = open(|limits| {
+            limits.write = Some(Duration::from_millis(400));
+            limits.write_rate = 1 << 30;
+            limits.read_body = Some(Duration::from_millis(400));
+            limits.read_body_rate = 1 << 30;
+        })
+        .await;
+        assert_eq!(get(&mut sender, port, "/plain").await.0, StatusCode::OK);
+        let (response, mut tunnel) = connect(&mut sender, port, "/ws", Protocol::WEBSOCKET).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        echoed(&mut tunnel, &client_frame(b"hello")).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        echoed(&mut tunnel, &client_frame(b"again")).await;
+        assert_eq!(get(&mut sender, port, "/plain").await.0, StatusCode::OK);
         drop((tunnel, sender));
         running.shutdown(Duration::from_secs(1)).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), drive).await;

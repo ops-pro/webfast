@@ -129,4 +129,6 @@ libc.workspace = true
 aws-lc-rs = { workspace = true, features = ["ring-io"] }
 rcgen.workspace = true
 tempfile.workspace = true
+# A clock the tests move: the limits counted in seconds (src/guard.rs) are tested without waiting.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream.workspace = true

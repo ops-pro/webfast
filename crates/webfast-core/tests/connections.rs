@@ -1,6 +1,8 @@
 //! What a connection pays and when it closes: the head timeout between keep-alive requests, idle
 //! HTTP/2 connections, bodiless HTTP/2 requests, the access log line a response leaves, an HTTP/2
-//! stream its client does not read, and requests taken back as soon as they are asked.
+//! stream its client does not read, requests taken back as soon as they are asked, and the
+//! Caddyfile's `timeouts`: a request body and a response whole in their time and at their least
+//! rate; an address's new connections a second, and its share of a port that is filling.
 
 use bytes::Bytes;
 use http::Request;
@@ -677,5 +679,395 @@ async fn an_http2_connection_that_goes_on_taking_back_after_the_close_is_cut() {
         started.elapsed()
     );
     assert!(closed_within(&mut stream, Duration::from_secs(2)).await.is_some());
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// An upstream that takes whatever it is sent and answers nothing.
+async fn silent_upstream() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn the_caddyfile_s_timeouts_are_the_port_s_limits() {
+    use webfast_core::config::Pace;
+    let seconds = Duration::from_secs;
+    let config = load(
+        "{\n\tservers {\n\t\ttimeouts {\n\t\t\tread_header 10s\n\t\t\tread_body 2m\n\t\t\tread_body_idle 20s 500\n\t\t\twrite 5m\n\t\t\twrite_idle 15s 1KiB\n\t\t\twrite_max_chunk 64KiB\n\t\t\tidle 1m\n\t\t}\n\t}\n}\n:0 {\n\trespond \"ok\"\n}\n",
+    );
+    let limits = config.servers[0].limits;
+    assert_eq!((limits.read_header, limits.idle), (seconds(10), seconds(60)));
+    assert_eq!(
+        limits.body_pace(),
+        Pace {
+            idle: seconds(20),
+            rate: 500,
+            whole: Some(seconds(120))
+        }
+    );
+    assert_eq!(
+        limits.write_pace(),
+        Pace {
+            idle: seconds(15),
+            rate: 1024,
+            whole: Some(seconds(300))
+        }
+    );
+    // Nothing said: the stall limit for both, no least rate, no time for the whole.
+    let limits = load(":0 {\n\trespond \"ok\"\n}\n").servers[0].limits;
+    let default = Pace {
+        idle: seconds(30),
+        rate: 0,
+        whole: None,
+    };
+    assert_eq!((limits.body_pace(), limits.write_pace()), (default, default));
+    // One of the idle times alone leaves the other at the stall limit.
+    let config =
+        load("{\n\tservers {\n\t\ttimeouts {\n\t\t\twrite_idle 1m\n\t\t}\n\t}\n}\n:0 {\n\trespond \"ok\"\n}\n");
+    let limits = config.servers[0].limits;
+    assert_eq!(
+        (limits.write_pace().idle, limits.body_pace().idle),
+        (seconds(60), seconds(30))
+    );
+
+    for (option, message) in [
+        ("read_body 0", "read_body must be more than 0"),
+        ("write -5s", "write must be more than 0"),
+        ("write_idle -1", "it is not turned off here"),
+        ("read_body_idle 10s fast", "the least rate is bytes a second"),
+        ("write_idle 10s 0", "the least rate is bytes a second"),
+        ("write_idle", "`write_idle <duration> [<min_rate>]`"),
+        ("read_body_idle 10s 500 2", "`read_body_idle <duration> [<min_rate>]`"),
+        ("write_max_chunk big", "write_max_chunk is a size"),
+        ("write_timeout 5s", "unsupported option"),
+    ] {
+        let text = format!(
+            "{{\n\tservers {{\n\t\ttimeouts {{\n\t\t\t{option}\n\t\t}}\n\t}}\n}}\n:0 {{\n\trespond \"ok\"\n}}\n"
+        );
+        let file = webfast_core::caddyfile::parse_str(&text, Path::new("Caddyfile")).unwrap();
+        let error = webfast_core::load_parsed(&file, 1 << 24)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(message), "{option}: {error}");
+    }
+}
+
+/// `write`: a response has that long from its request's head, whatever it waits for. On HTTP/1.1
+/// the connection is cut, as Go's server cuts it for Caddy; between requests nothing counts.
+#[tokio::test]
+async fn an_http1_response_not_written_in_its_time_is_cut() {
+    let (upstream, _heard) = holding_upstream().await;
+    let mut config = load(&format!(":0 {{\n\treverse_proxy 127.0.0.1:{upstream}\n}}\n"));
+    config.servers[0].limits.write = Some(Duration::from_millis(600));
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let after = closed_within(&mut stream, Duration::from_secs(5))
+        .await
+        .expect("the connection was cut");
+    assert!(
+        after >= Duration::from_millis(400) && after < Duration::from_secs(3),
+        "cut after {after:?}"
+    );
+
+    // Answered in time, twice, with more than `write` between the two.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let first = ask(&mut stream, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let second = ask(&mut stream, "GET /again HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A flood read 4 KiB at a time, twenty times a second, through a small receive buffer: when the
+/// proxy lets go of the flood's upstream, within three seconds, or `None`.
+async fn flood_read_slowly(rate: u64) -> Option<Duration> {
+    let (upstream, mut gone) = flood_and_events().await;
+    let mut config = load(&format!(":0 {{\n\treverse_proxy 127.0.0.1:{upstream}\n}}\n"));
+    config.servers[0].limits.write_idle = Some(Duration::from_secs(1));
+    config.servers[0].limits.write_rate = rate;
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut stream = socket
+        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /flood HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let asked = Instant::now();
+    let reading = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let let_go = tokio::time::timeout(Duration::from_secs(3), gone.recv())
+        .await
+        .ok()
+        .flatten()
+        .map(|at| at.duration_since(asked));
+    reading.abort();
+    running.shutdown(Duration::from_secs(1)).await;
+    let_go
+}
+
+/// `write_idle <duration> <min_rate>`: a client that takes a little all the time is never still
+/// for the idle time, and without a least rate holds its response, and the upstream's, for as
+/// long as it likes. With one, the time its response's writes waited for it is counted together.
+#[tokio::test]
+async fn an_http1_response_read_slower_than_its_least_rate_is_cut() {
+    assert_eq!(flood_read_slowly(0).await, None, "bytes that move keep it going");
+    // 16 MiB a second asked, some 80 KiB a second taken: what went buys no time to speak of, and
+    // the one second of the idle time is all there is.
+    let after = flood_read_slowly(16 << 20).await.expect("cut");
+    assert!(
+        after >= Duration::from_millis(800) && after < Duration::from_millis(2900),
+        "cut after {after:?}"
+    );
+}
+
+/// A POST whose body trickles, ten bytes every 100 ms: the status it is answered with and when,
+/// or `None` when it is still going after `limit`.
+async fn trickled(port: u16, limit: Duration) -> Option<(u16, Duration)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(b"POST /in HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (mut read, mut write) = stream.into_split();
+    let sending = tokio::spawn(async move {
+        while write.write_all(b"a\r\n0123456789\r\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let mut buf = [0u8; 1024];
+    let answered = tokio::time::timeout(limit, read.read(&mut buf)).await;
+    sending.abort();
+    match answered {
+        Ok(Ok(n)) if n >= 12 => {
+            let status = String::from_utf8_lossy(&buf[9..12]).parse().expect("a status");
+            Some((status, started.elapsed()))
+        }
+        Ok(other) => panic!("closed with no answer: {other:?}"),
+        Err(_) => None,
+    }
+}
+
+/// `read_body` and the least rate of `read_body_idle`: a body that never stands still for the
+/// idle time is ended all the same, and its request answered 408.
+#[tokio::test]
+async fn a_request_body_that_trickles_is_ended_by_read_body_and_by_its_least_rate() {
+    let upstream = silent_upstream().await;
+    let start = |limits: fn(&mut webfast_core::config::Limits)| async move {
+        let mut config = load(&format!(":0 {{\n\treverse_proxy 127.0.0.1:{upstream}\n}}\n"));
+        config.servers[0].limits.read_body_idle = Some(Duration::from_millis(400));
+        limits(&mut config.servers[0].limits);
+        let running = server::start(config).await.unwrap();
+        let port = running.bound[0].1.port();
+        (running, port)
+    };
+    // The idle time alone: every 100 ms something comes, and it goes on.
+    let (running, port) = start(|_| {}).await;
+    assert_eq!(trickled(port, Duration::from_millis(1500)).await, None);
+    running.shutdown(Duration::from_secs(1)).await;
+    // `read_body`: whole within 700 ms of the head, or not at all.
+    let (running, port) = start(|limits| limits.read_body = Some(Duration::from_millis(700))).await;
+    let (status, after) = trickled(port, Duration::from_secs(5)).await.expect("answered");
+    assert_eq!(status, 408);
+    assert!(
+        after >= Duration::from_millis(500) && after < Duration::from_secs(3),
+        "after {after:?}"
+    );
+    running.shutdown(Duration::from_secs(1)).await;
+    // A least rate of 10 KiB a second against its hundred bytes: the 400 ms of the idle time
+    // are all it has.
+    let (running, port) = start(|limits| limits.read_body_rate = 10 << 10).await;
+    let (status, after) = trickled(port, Duration::from_secs(5)).await.expect("answered");
+    assert_eq!(status, 408);
+    assert!(
+        after >= Duration::from_millis(300) && after < Duration::from_secs(3),
+        "after {after:?}"
+    );
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// `write` on HTTP/2: the stream is reset, what it held is let go, and the connection's other
+/// streams go on.
+#[tokio::test]
+async fn an_http2_response_not_written_in_its_time_is_reset() {
+    let (upstream, mut heard) = holding_upstream().await;
+    let mut config = proxy_over_h2c(upstream);
+    config.servers[0].limits.write = Some(Duration::from_millis(1500));
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+    let (mut sender, conn) = h2_with_window(port, 64 << 10).await;
+
+    let request = Request::get("http://localhost/hold")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let started = Instant::now();
+    let answer = tokio::time::timeout(Duration::from_secs(6), sender.send_request(request))
+        .await
+        .expect("the stream has ended");
+    let after = started.elapsed();
+    let error = answer.expect_err("an upstream that holds its request answers nothing");
+    assert_eq!(reset_with(&error), Some(h2::Reason::CANCEL), "{error:?}");
+    assert!(
+        after >= Duration::from_millis(1300) && after < Duration::from_secs(4),
+        "reset after {after:?}"
+    );
+    assert!(heard.try_recv().is_ok(), "the upstream had the request");
+    // Asked after the first, answered at once: the connection is none the worse.
+    assert_eq!(get(&mut sender, "/").await.status(), 200);
+    assert!(!conn.is_finished());
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// The least rate on an HTTP/2 stream: the client of `an_http2_stream_read_slowly_is_not_reset`,
+/// which takes 1 KiB ten times a second and so never stalls, against a least rate it does not
+/// keep.
+#[tokio::test]
+async fn an_http2_stream_read_slower_than_its_least_rate_is_reset() {
+    let (upstream, mut gone) = flood_and_events().await;
+    let mut config = proxy_over_h2c(upstream);
+    config.servers[0].limits.write_rate = 1 << 20;
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+    let (mut sender, conn) = h2_with_window(port, 1 << 10).await;
+
+    let mut body = get(&mut sender, "/flood").await.into_body();
+    let started = Instant::now();
+    let error = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("the next frame, or the stream's end")
+            .expect("a flood has no end");
+        match frame {
+            Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(error) => break error,
+        }
+        assert!(started.elapsed() < Duration::from_secs(4), "not reset");
+    };
+    let after = started.elapsed();
+    assert_eq!(reset_with(&error), Some(h2::Reason::CANCEL), "{error:?}");
+    assert!(
+        after >= Duration::from_millis(400) && after < Duration::from_secs(3),
+        "reset after {after:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), gone.recv())
+        .await
+        .expect("the request to the upstream was let go")
+        .unwrap();
+    assert_eq!(get(&mut sender, "/events").await.status(), 200);
+    assert!(!conn.is_finished());
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// A connection to `port` that was taken: a request on it is answered, where one refused is
+/// closed with nothing said. `from`: the client's address (any of 127.0.0.0/8 on Linux).
+async fn taken(port: u16, from: Option<&str>) -> Option<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if let Some(from) = from {
+        socket.bind(format!("{from}:0").parse().unwrap()).unwrap();
+    }
+    let mut stream = socket.connect(([127, 0, 0, 1], port).into()).await.ok()?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+        .await
+        .ok()?;
+    let mut buf = [0u8; 512];
+    match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            assert!(buf.starts_with(b"HTTP/1.1 200"), "{:?}", &buf[..n.min(16)]);
+            Some(stream)
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn an_address_makes_no_more_connections_a_second_than_the_port_lets_it() {
+    let mut config = load(":0 {\n\trespond \"ok\"\n}\n");
+    config.servers[0].limits.max_new_per_ip = 3;
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+
+    // Forty, one after another, each closed as soon as it is answered: no two are open
+    // together, so only the count of the second refuses any. Three are taken in each second
+    // the forty fall in, which is one or two unless the machine stands still.
+    let started = Instant::now();
+    let mut answered = 0;
+    for _ in 0..40 {
+        answered += usize::from(taken(port, None).await.is_some());
+    }
+    let seconds = started.elapsed().as_secs() as usize + 2;
+    assert!((3..=3 * seconds).contains(&answered), "{answered} in {seconds} s");
+    // The next second is counted anew.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(taken(port, None).await.is_some());
+    running.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Other addresses of the loopback network as the client's are Linux's.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn past_half_of_a_port_an_address_holds_less_of_it() {
+    let mut config = load(":0 {\n\trespond \"ok\"\n}\n");
+    config.servers[0].limits.max_connections = 32;
+    config.servers[0].limits.max_per_ip = 12;
+    let running = server::start(config).await.unwrap();
+    let port = running.bound[0].1.port();
+
+    // As many as each address is let, all kept open.
+    let mut held = Vec::new();
+    let mut of = [0usize; 3];
+    for (count, from) in of.iter_mut().zip(["127.0.0.2", "127.0.0.3", "127.0.0.4"]) {
+        for _ in 0..16 {
+            match taken(port, Some(from)).await {
+                Some(stream) => {
+                    *count += 1;
+                    held.push(stream);
+                }
+                None => break,
+            }
+        }
+    }
+    // The first finds the port empty and takes its whole limit; the second passes the port's
+    // half on the way and stops short of it; the third is still let in, for less again, and
+    // for no less than four. Places are left for the addresses that come after.
+    assert_eq!(of[0], 12, "{of:?}");
+    assert!((4..12).contains(&of[1]), "{of:?}");
+    assert!((4..=of[1]).contains(&of[2]), "{of:?}");
+    assert!(held.len() < 32, "{of:?}");
+    assert!(taken(port, Some("127.0.0.5")).await.is_some(), "{of:?}");
+    // What an address holds is not taken from it when its share has become less.
+    let first = &mut held[0];
+    let again = ask(first, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n").await;
+    assert!(again.starts_with("HTTP/1.1 200"), "{again}");
+    drop(held);
     running.shutdown(Duration::from_secs(1)).await;
 }
