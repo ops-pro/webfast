@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.1.15 — 2026-12-25
+
+The server read against the attacks a web server meets: what was found is closed, the limits a
+slow or a numerous client runs into are there to set, the rest is written down, and what is
+found in other servers is watched. And a site's `tls` block takes Caddy's `protocols`,
+`ciphers` and `curves`.
 
 - **The server read against the attacks a web server meets**, and what was found written down:
   docs/security.md has each kind — floods and slow clients, each version of HTTP, TLS, the
@@ -86,6 +91,12 @@
   (docs/configuration.md, TLS versions, cipher suites and curves).
 - Libraries: `jsonschema` 0.67, `tokio` 1.55, `zstd` 0.14.6, and the newest compatible versions
   of the rest.
+- The modules are [webfast-modules 0.1.8](https://github.com/ops-pro/webfast-modules/releases/tag/v0.1.8):
+  the OWASP CRS at 4.32.0 in the CRS engine, where `.` in a rule's regex is any byte now, a
+  line feed too, as ModSecurity compiles the rules — **a line feed hid an attack from every
+  rule written with `.` between its words** (`exec%0axp_cmdshell`) — and the challenge's
+  redirect back to a request's path stays on the site (`GET //evil.example/` was answered
+  with `Location: //evil.example/`).
 
 Worth knowing:
 
@@ -114,6 +125,11 @@ Worth knowing:
 - An HTTP/3 request with `Connection`, `Transfer-Encoding`, `Upgrade` or `Keep-Alive`, or with
   a Content-Length that is not one number, gets 400. No browser sends one.
 - A `tls` block with `protocols`, `ciphers` or `curves` was an error at start, and now loads.
+- With the CRS engine: `allowed_methods` and `allowed_http_versions` are written between pipes
+  since CRS 4.31 (`'|GET| |HEAD| |POST|'`; a list written the old way is read as the same
+  list); with `.` matching a line feed some rules match a value of several lines that they did
+  not, as under ModSecurity; an exclusion written for 942190 because of its
+  `exec … xp_cmdshell` or `select … user(` checks needs 942570 beside it.
 - For code written against `webfast-core`: `config::Limits` has `max_new_per_ip`, `write_idle`,
   `read_body_idle`, `write_rate`, `read_body_rate`, `read_body` and `write`; `cache::Settings`
   has `ignore` and `key_headers`; `server::stall_limited` and `guard::StalledBody::new` take a
